@@ -9,11 +9,11 @@ on:
       version:
         description: 'Release version (e.g., v1.0.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 env:
-  GO_VERSION: '1.21'
-  NODE_VERSION: '18'
+  GO_VERSION: '1.27.x'
+  NODE_VERSION: '22'
 
 jobs:
   build-and-release:
@@ -31,6 +31,7 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version: ${{ env.GO_VERSION }}
+        check-latest: true
 
     - name: Set up Node.js
       uses: actions/setup-node@v4
@@ -74,7 +75,12 @@ jobs:
 
     - name: Run tests
       run: |
-        go test -v ./...
+        go test -race ./...
+        go vet ./...
+        cd chuan-next
+        yarn test
+        yarn typecheck
+        yarn lint
 
     - name: Build application
       run: |
@@ -137,6 +143,10 @@ jobs:
           - ✅ WebRTC 点对点传输
           - ✅ 实时状态同步
           
+          ### 授权与源码 / Licensing and source
+
+          [AGPL-3.0-only](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/LICENSE) · [商业授权 / Commercial licensing](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/COMMERCIAL.md) · [本次构建对应源码 / Corresponding source](https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz)
+
           ### 🔐 校验和
           
           每个二进制文件都附带了 SHA256 校验和文件（.sha256），用于验证文件完整性。
@@ -146,6 +156,8 @@ jobs:
           📅 构建时间: ${{ steps.build_date.outputs.date }}
           🏗️ 构建环境: GitHub Actions
         files: |
+          dist/LICENSE
+          dist/COMMERCIAL.md
           dist/file-transfer-server.exe
           dist/file-transfer-server.exe.sha256
           dist/file-transfer-server-macos-amd64

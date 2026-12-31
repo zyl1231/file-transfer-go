@@ -13,7 +13,7 @@ const TAB_NAMES: Record<TabType, string> = {
   webrtc: '文件传输',
   message: '文字传输',
   desktop: '桌面共享',
-  wechat: '交流反馈',
+  wechat: '微信群',
   settings: '设置'
 };
 
@@ -158,7 +158,7 @@ export const useTabNavigation = () => {
     }
     
     return true;
-  }, [activeTab, hasActiveConnection, disconnectWebRTC]);
+  }, [activeTab, hasActiveConnection, disconnectWebRTC, showConfirmDialog]);
 
   // 获取连接状态信息
   const getConnectionInfo = useCallback(() => {

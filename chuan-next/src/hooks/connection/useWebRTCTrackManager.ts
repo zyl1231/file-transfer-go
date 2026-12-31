@@ -1,6 +1,7 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { WebRTCStateManager } from '../ui/webRTCStore';
 import type { TrackHandler, Unsubscribe } from './types';
+import { createIdentitySafeRegistry } from './subscriptionRegistry';
 
 /**
  * WebRTC 媒体轨道管理器接口
@@ -20,7 +21,7 @@ export interface WebRTCTrackManager {
   registerTrackHandler: (key: string, handler: TrackHandler) => Unsubscribe;
   
   // 创建并发送 SDP Offer（用于初始连接）
-  createOffer: (pc: RTCPeerConnection, ws: WebSocket) => Promise<void>;
+  createOffer: (pc: RTCPeerConnection, ws: WebSocket, trickleOnly?: boolean) => Promise<void>;
   
   // 立即创建 Offer（用于媒体轨道变更后的重新协商）
   createOfferNow: (pc: RTCPeerConnection, ws: WebSocket) => Promise<boolean>;
@@ -28,6 +29,8 @@ export interface WebRTCTrackManager {
   // ── 内部方法，仅供 ConnectionCore 调用 ──
   setPeerConnection: (pc: RTCPeerConnection | null) => void;
   setWebSocket: (ws: WebSocket | null) => void;
+  /** 释放页面级管理器拥有的引用和处理器 */
+  dispose: () => void;
 }
 
 /**
@@ -45,28 +48,30 @@ export function useWebRTCTrackManager(
   const wsRef = useRef<WebSocket | null>(null);
 
   // 多监听器：key → handler（如 'desktop-share' → handler, 'voice-chat' → handler）
-  const trackHandlers = useRef<Map<string, TrackHandler>>(new Map());
+  const trackHandlers = useRef(createIdentitySafeRegistry<string, TrackHandler>());
 
   // ── 复合分发：将 ontrack 事件广播给所有已注册的处理器 ──
   const dispatchTrackEvent = useCallback((event: RTCTrackEvent) => {
-    const handlerCount = trackHandlers.current.size;
+    const handlers = [...trackHandlers.current.values()];
+    const handlerCount = handlers.length;
     if (handlerCount === 0) {
       console.warn('[TrackManager] 收到轨道事件但无处理器注册:', event.track.kind, event.track.id);
       return;
     }
     console.log(`[TrackManager] 📡 分发轨道事件 (${event.track.kind}) 给 ${handlerCount} 个处理器`);
-    trackHandlers.current.forEach((handler, key) => {
+    handlers.forEach((handler) => {
       try {
         handler(event);
       } catch (error) {
-        console.error(`[TrackManager] 轨道处理器 "${key}" 执行出错:`, error);
+        console.error('[TrackManager] 轨道处理器执行出错:', error);
       }
     });
   }, []);
 
   // ── SDP Offer 创建 ──
-  const createOffer = useCallback(async (pc: RTCPeerConnection, ws: WebSocket) => {
+  const createOffer = useCallback(async (pc: RTCPeerConnection, ws: WebSocket, trickleOnly = false) => {
     try {
+      if (pcRef.current !== pc || wsRef.current !== ws) return;
       console.log('[TrackManager] 🎬 开始创建 Offer，当前轨道数:', pc.getSenders().length);
       
       const offer = await pc.createOffer({
@@ -74,39 +79,16 @@ export function useWebRTCTrackManager(
         offerToReceiveVideo: true,
       });
       await pc.setLocalDescription(offer);
-      console.log('[TrackManager] ✅ 本地描述设置完成');
+      if (pcRef.current !== pc || wsRef.current !== ws) return;
+      console.log('[TrackManager] ✅ 本地描述设置完成，ICE 收集中:', pc.iceGatheringState);
 
-      // ICE 收集超时保护
-      const iceTimeout = setTimeout(() => {
-        if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
-          ws.send(JSON.stringify({ type: 'offer', payload: pc.localDescription }));
-          console.log('[TrackManager] 📤 发送 Offer (ICE 收集超时)');
-        }
-      }, 5000);
-
-      if (pc.iceGatheringState === 'complete') {
-        clearTimeout(iceTimeout);
-        if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
-          ws.send(JSON.stringify({ type: 'offer', payload: pc.localDescription }));
-          console.log('[TrackManager] 📤 发送 Offer (ICE 已完成)');
-        }
-      } else {
-        pc.onicegatheringstatechange = () => {
-          if (pc.iceGatheringState === 'complete') {
-            clearTimeout(iceTimeout);
-            if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
-              ws.send(JSON.stringify({ type: 'offer', payload: pc.localDescription }));
-              console.log('[TrackManager] 📤 发送 Offer (ICE 收集完成)');
-            }
-          }
-        };
-        pc.onicecandidate = (event) => {
-          if (event.candidate) {
-            console.log('[TrackManager] 🧊 ICE 候选:', event.candidate.candidate.substring(0, 50) + '...');
-          }
-        };
+      if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
+        // localDescription can already contain gathered candidates and bypass the host-first window.
+        ws.send(JSON.stringify({ type: 'offer', payload: trickleOnly ? offer : pc.localDescription }));
+        console.log('[TrackManager] 📤 发送 Offer (trickle ICE)');
       }
     } catch (error) {
+      if (pcRef.current !== pc || wsRef.current !== ws) return;
       console.error('[TrackManager] ❌ 创建 Offer 失败:', error);
       stateManager.updateState({ error: '创建连接失败', isConnecting: false, canRetry: true });
     }
@@ -145,11 +127,10 @@ export function useWebRTCTrackManager(
 
   const registerTrackHandler = useCallback((key: string, handler: TrackHandler): Unsubscribe => {
     console.log('[TrackManager] 注册轨道处理器:', key);
-    trackHandlers.current.set(key, handler);
-
+    const unsubscribe = trackHandlers.current.register(key, handler);
     return () => {
       console.log('[TrackManager] 取消注册轨道处理器:', key);
-      trackHandlers.current.delete(key);
+      unsubscribe();
     };
   }, []);
 
@@ -183,7 +164,17 @@ export function useWebRTCTrackManager(
     wsRef.current = ws;
   }, []);
 
-  return {
+  const dispose = useCallback(() => {
+    const pc = pcRef.current;
+    if (pc) {
+      pc.ontrack = null;
+    }
+    pcRef.current = null;
+    wsRef.current = null;
+    trackHandlers.current.clear();
+  }, []);
+
+  return useMemo(() => ({
     addTrack,
     removeTrack,
     registerTrackHandler,
@@ -191,5 +182,15 @@ export function useWebRTCTrackManager(
     createOfferNow,
     setPeerConnection,
     setWebSocket,
-  };
+    dispose,
+  }), [
+    addTrack,
+    createOffer,
+    createOfferNow,
+    dispose,
+    registerTrackHandler,
+    removeTrack,
+    setPeerConnection,
+    setWebSocket,
+  ]);
 }

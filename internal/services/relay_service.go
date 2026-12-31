@@ -1,21 +1,26 @@
 package services
 
 import (
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"sync"
 	"time"
 
+	"chuan/internal/database"
+
 	"github.com/gorilla/websocket"
 )
 
 // RelayService 处理 WebSocket 数据中继（当 P2P 失败时的降级方案）
 type RelayService struct {
-	rooms    map[string]*RelayRoom
-	roomsMux sync.RWMutex
-	upgrader websocket.Upgrader
+	rooms              map[string]*RelayRoom
+	roomsMux           sync.RWMutex
+	upgrader           websocket.Upgrader
+	maxFileBytesLoader func() int64
 	// 复用 WebRTCService 来验证房间
 	webrtcService *WebRTCService
 }
@@ -30,11 +35,19 @@ type RelayRoom struct {
 }
 
 // RelayClient 中继客户端
+var errRelayFull = errors.New("中继房间已达并发上限")
+
 type RelayClient struct {
-	ID         string
-	Role       string // "sender" or "receiver"
-	Connection *websocket.Conn
-	mu         sync.Mutex
+	closed          chan struct{}
+	ID              string
+	Role            string // "sender" or "receiver"
+	ProtocolVersion int
+	Token           string
+	Connection      *websocket.Conn
+	networkHint     serverNetworkHint
+	filePolicy      relayFilePolicy
+	mu              sync.Mutex
+	closeOnce       sync.Once
 }
 
 // RelayMessage 中继消息的包装格式
@@ -44,175 +57,310 @@ type RelayMessage struct {
 	Payload json.RawMessage `json:"payload,omitempty"` // JSON 消息体
 }
 
+const (
+	relayWriteTimeout        = 10 * time.Second
+	relayMaxMessageBytes     = 256 * 1024
+	relayFallbackMaxFileSize = 256 * 1024 * 1024
+
+	relayErrorInvalidCredentials = "invalid-relay-credentials"
+	relayErrorRoleOccupied       = "relay-role-occupied"
+	relayErrorFilePolicy         = "relay-file-policy-violation"
+)
+
+func (client *RelayClient) writeJSON(value interface{}) error {
+	if client == nil || client.Connection == nil {
+		return nil
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if err := client.Connection.SetWriteDeadline(time.Now().Add(relayWriteTimeout)); err != nil {
+		return err
+	}
+	return client.Connection.WriteJSON(value)
+}
+
+func (client *RelayClient) writeMessage(messageType int, data []byte) error {
+	if client == nil || client.Connection == nil {
+		return nil
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if err := client.Connection.SetWriteDeadline(time.Now().Add(relayWriteTimeout)); err != nil {
+		return err
+	}
+	return client.Connection.WriteMessage(messageType, data)
+}
+
+func (client *RelayClient) closeWith(code int, reason string) {
+	if client == nil || client.Connection == nil {
+		return
+	}
+	client.closeOnce.Do(func() {
+		if client.closed != nil {
+			close(client.closed)
+		}
+		client.mu.Lock()
+		deadline := time.Now().Add(relayWriteTimeout)
+		_ = client.Connection.SetWriteDeadline(deadline)
+		_ = client.Connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), deadline)
+		client.mu.Unlock()
+		_ = client.Connection.Close()
+	})
+}
+
+func (client *RelayClient) closeTransport() {
+	if client == nil || client.Connection == nil {
+		return
+	}
+	client.closeOnce.Do(func() {
+		if client.closed != nil {
+			close(client.closed)
+		}
+		_ = client.Connection.Close()
+	})
+}
+
+func (rs *RelayService) insertRelayClient(code string, client *RelayClient) (*RelayRoom, *RelayClient, *RelayClient, error) {
+	if client == nil || (client.Role != "sender" && client.Role != "receiver") {
+		return nil, nil, nil, fmt.Errorf("invalid relay role")
+	}
+	rs.roomsMux.Lock()
+	defer rs.roomsMux.Unlock()
+
+	room := rs.rooms[code]
+	if room == nil {
+		if rs.webrtcService != nil && rs.webrtcService.Ops != nil {
+			limit := rs.webrtcService.Ops.policy.Load().Rooms
+			if limit > 0 && int64(len(rs.rooms)) >= limit {
+				return nil, nil, nil, errRelayFull
+			}
+		}
+		room = &RelayRoom{Code: code, CreatedAt: time.Now()}
+		rs.rooms[code] = room
+	}
+
+	room.mu.Lock()
+	defer room.mu.Unlock()
+
+	var occupied, peer *RelayClient
+	if client.Role == "sender" {
+		occupied = room.Sender
+		peer = room.Receiver
+	} else if client.Role == "receiver" {
+		occupied = room.Receiver
+		peer = room.Sender
+	}
+	if occupied != nil && (len(occupied.Token) != len(client.Token) || subtle.ConstantTimeCompare([]byte(occupied.Token), []byte(client.Token)) != 1) {
+		return room, nil, peer, fmt.Errorf("relay role is occupied by another session")
+	}
+	if client.Role == "sender" {
+		room.Sender = client
+	} else {
+		room.Receiver = client
+	}
+	return room, occupied, peer, nil
+}
+
+func (rs *RelayService) removeRelayClient(code string, room *RelayRoom, client *RelayClient) (*RelayClient, bool) {
+	rs.roomsMux.Lock()
+	defer rs.roomsMux.Unlock()
+	room.mu.Lock()
+	defer room.mu.Unlock()
+
+	if rs.rooms[code] != room {
+		return nil, false
+	}
+
+	var peer *RelayClient
+	removed := false
+	if client.Role == "sender" && room.Sender == client {
+		room.Sender = nil
+		peer = room.Receiver
+		removed = true
+	} else if client.Role == "receiver" && room.Receiver == client {
+		room.Receiver = nil
+		peer = room.Sender
+		removed = true
+	}
+	if removed && room.Sender == nil && room.Receiver == nil {
+		delete(rs.rooms, code)
+	}
+	return peer, removed
+}
+
+func (rs *RelayService) detachReceiver(code string) {
+	rs.roomsMux.RLock()
+	room := rs.rooms[code]
+	var receiver *RelayClient
+	if room != nil {
+		room.mu.Lock()
+		receiver = room.Receiver
+		room.mu.Unlock()
+	}
+	rs.roomsMux.RUnlock()
+	if receiver != nil {
+		rs.removeRelayClient(code, room, receiver)
+		receiver.closeTransport()
+	}
+}
+
 func NewRelayService(webrtcService *WebRTCService) *RelayService {
-	return &RelayService{
-		rooms:         make(map[string]*RelayRoom),
-		roomsMux:      sync.RWMutex{},
-		webrtcService: webrtcService,
+	rs := &RelayService{
+		rooms:              make(map[string]*RelayRoom),
+		roomsMux:           sync.RWMutex{},
+		webrtcService:      webrtcService,
+		maxFileBytesLoader: loadRelayMaxFileBytes,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
 				return true
 			},
-			// 增大消息尺寸限制以支持文件传输（10MB）
-			ReadBufferSize:  10 * 1024 * 1024,
-			WriteBufferSize: 10 * 1024 * 1024,
+			ReadBufferSize:  64 * 1024,
+			WriteBufferSize: 64 * 1024,
 		},
 	}
+	if webrtcService != nil {
+		webrtcService.relay = rs
+	}
+	return rs
+}
+
+func loadRelayMaxFileBytes() int64 {
+	value, err := database.GetSiteConfig("relay_max_file_size")
+	if err != nil {
+		log.Printf("[Relay] 读取文件大小限制失败，使用安全回退值: %v", err)
+		return relayFallbackMaxFileSize
+	}
+	maxBytes, err := parseRelayMaxFileBytes(value)
+	if err != nil {
+		log.Printf("[Relay] 文件大小限制配置无效，使用安全回退值: %v", err)
+		return relayFallbackMaxFileSize
+	}
+	return maxBytes
 }
 
 // HandleRelayWebSocket 处理中继 WebSocket 连接
 func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Request) {
-	log.Printf("[Relay] 收到中继 WebSocket 连接请求: %s", r.URL.String())
+	logRelayRequest(r)
+
+	// 检查中继服务总开关
+	if relayEnabled, err := database.GetSiteConfig("relay_enabled"); err == nil && relayEnabled == "false" {
+		log.Printf("[Relay] 中继服务已关闭，拒绝连接")
+		http.Error(w, "WS 中继服务已关闭", http.StatusForbidden)
+		return
+	}
 
 	conn, err := rs.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[Relay] WebSocket 升级失败: %v", err)
 		return
 	}
-	// 设置最大消息大小为 10MB
-	conn.SetReadLimit(10 * 1024 * 1024)
-	defer conn.Close()
+	conn.SetReadLimit(relayMaxMessageBytes)
 
-	// 获取参数
 	code := r.URL.Query().Get("code")
 	role := r.URL.Query().Get("role")
+	protocolText := r.URL.Query().Get("protocol")
+	token := r.URL.Query().Get("token")
+	clientID := "relay-client-unregistered"
+	if rs.webrtcService != nil {
+		clientID = rs.webrtcService.generateClientID()
+	}
+	client := &RelayClient{closed: make(chan struct{}),
+		ID:              clientID,
+		Role:            role,
+		ProtocolVersion: relayProtocolVersion,
+		Token:           token,
+		Connection:      conn,
+	}
+	defer client.closeTransport()
 
 	log.Printf("[Relay] 连接参数: code=%s, role=%s", code, role)
 
-	if code == "" || (role != "sender" && role != "receiver") {
-		log.Printf("[Relay] 参数无效: code=%s, role=%s", code, role)
-		conn.WriteJSON(map[string]interface{}{
-			"type":  "error",
-			"error": "连接参数无效",
-		})
+	if code == "" || (role != "sender" && role != "receiver") || protocolText != "2" || token == "" {
+		log.Printf("[Relay] 连接凭据无效: code=%s, role=%s", code, role)
+		rs.rejectRelayClient(client, relayErrorInvalidCredentials, "中继连接凭据无效，请刷新页面后重试")
 		return
 	}
-
-	// 验证房间是否存在（通过 WebRTC service 验证）
-	status := rs.webrtcService.GetRoomStatus(code)
-	exists, _ := status["exists"].(bool)
-	if !exists {
-		log.Printf("[Relay] 房间不存在: %s", code)
-		conn.WriteJSON(map[string]interface{}{
-			"type":  "error",
-			"error": "房间不存在或已过期",
-		})
+	if rs.webrtcService == nil {
+		log.Printf("[Relay] 中继身份验证失败: code=%s, role=%s", code, role)
+		rs.rejectRelayClient(client, relayErrorInvalidCredentials, "中继连接凭据无效或已过期，请刷新页面后重试")
 		return
 	}
+	networkHint, authorized := rs.webrtcService.AuthorizeRelay(code, role, relayProtocolVersion, token)
+	if !authorized {
+		log.Printf("[Relay] 中继身份验证失败: code=%s, role=%s", code, role)
+		rs.rejectRelayClient(client, relayErrorInvalidCredentials, "中继连接凭据无效或已过期，请刷新页面后重试")
+		return
+	}
+	client.networkHint = networkHint
 
-	// 创建或获取中继房间
-	rs.roomsMux.Lock()
-	room, ok := rs.rooms[code]
-	if !ok {
-		room = &RelayRoom{
-			Code:      code,
-			CreatedAt: time.Now(),
+	maxFileBytes := int64(relayFallbackMaxFileSize)
+	if rs.maxFileBytesLoader != nil {
+		maxFileBytes = rs.maxFileBytesLoader()
+	}
+	client.filePolicy.maxFileBytes = maxFileBytes
+
+	room, replaced, peer, err := rs.insertRelayClient(code, client)
+	if err != nil {
+		if errors.Is(err, errRelayFull) {
+			rs.rejectRelayClient(client, "relay-full", err.Error())
+			return
 		}
-		rs.rooms[code] = room
+		log.Printf("[Relay] 中继角色注册失败: code=%s, role=%s", code, role)
+		rs.rejectRelayClient(client, relayErrorRoleOccupied, "当前中继角色已由另一会话占用")
+		return
 	}
-	rs.roomsMux.Unlock()
-
-	// 创建客户端
-	client := &RelayClient{
-		ID:         rs.webrtcService.generateClientID(),
-		Role:       role,
-		Connection: conn,
-	}
-
-	// 添加到房间
-	room.mu.Lock()
-	if role == "sender" {
-		// 关闭旧的 sender 连接
-		if room.Sender != nil {
-			room.Sender.Connection.Close()
+	defer func() {
+		peer, removed := rs.removeRelayClient(code, room, client)
+		if !removed {
+			log.Printf("[Relay] 忽略已被替换客户端的过期清理: ID=%s, Room=%s", client.ID, code)
+			return
 		}
-		room.Sender = client
-	} else {
-		// 关闭旧的 receiver 连接
-		if room.Receiver != nil {
-			room.Receiver.Connection.Close()
+		if peer != nil {
+			if err := peer.writeJSON(serverControlMessage("relay-peer-left", map[string]interface{}{
+				"peer_role": role,
+			})); err != nil {
+				log.Printf("[Relay] 通知对方离开失败: Room=%s, Role=%s, err=%v", code, role, err)
+			}
 		}
-		room.Receiver = client
-	}
+		log.Printf("[Relay] 客户端断开中继: ID=%s, Room=%s", client.ID, code)
+	}()
 
-	// 检查对方是否已连接，通知双方 relay 已就绪
-	peerConnected := false
-	if role == "sender" && room.Receiver != nil {
-		peerConnected = true
-	} else if role == "receiver" && room.Sender != nil {
-		peerConnected = true
+	if replaced != nil && replaced != client {
+		replaced.closeWith(websocket.CloseGoingAway, "中继连接已被同一会话的新连接替换")
 	}
-	room.mu.Unlock()
+	signalRoom := rs.webrtcService.roomByCode(code)
+	if signalRoom == nil || !rs.webrtcService.ValidateRelayAccess(code, role, relayProtocolVersion, token) {
+		return
+	}
+	peerConnected := peer != nil
 
 	log.Printf("[Relay] 客户端加入中继房间: ID=%s, Role=%s, Room=%s, 对方是否在线=%v", client.ID, role, code, peerConnected)
 
-	// 通知自己已就绪
-	conn.WriteJSON(map[string]interface{}{
-		"type":           "relay-ready",
-		"role":           role,
-		"peer_connected": peerConnected,
-	})
-
-	// 如果对方已连接，通知对方
-	if peerConnected {
-		room.mu.Lock()
-		var peer *RelayClient
-		if role == "sender" {
-			peer = room.Receiver
-		} else {
-			peer = room.Sender
-		}
-		room.mu.Unlock()
-
-		if peer != nil {
-			peer.mu.Lock()
-			peer.Connection.WriteJSON(map[string]interface{}{
-				"type":      "relay-peer-joined",
-				"peer_role": role,
-			})
-			peer.mu.Unlock()
-		}
+	// 运行日志记录
+	if database.IsAuditEnabled() {
+		clientIP := rs.webrtcService.ClientIP(r)
+		go database.InsertAuditLog(code, clientIP, role, "relay", "", 0, "", "connect")
 	}
 
-	// 连接关闭时清理
-	defer func() {
-		room.mu.Lock()
-		if role == "sender" && room.Sender != nil && room.Sender.ID == client.ID {
-			room.Sender = nil
-		} else if role == "receiver" && room.Receiver != nil && room.Receiver.ID == client.ID {
-			room.Receiver = nil
+	if err := client.writeJSON(serverControlMessage("relay-ready", map[string]interface{}{
+		"role":              role,
+		"peer_connected":    peerConnected,
+		"max_message_bytes": relayMaxMessageBytes,
+		"network_hint":      client.networkHint,
+	})); err != nil {
+		log.Printf("[Relay] 通知客户端就绪失败: Room=%s, Role=%s, err=%v", code, role, err)
+		return
+	}
+
+	if peer != nil {
+		if err := peer.writeJSON(serverControlMessage("relay-peer-joined", map[string]interface{}{
+			"peer_role":         role,
+			"max_message_bytes": relayMaxMessageBytes,
+			"network_hint":      peer.networkHint,
+		})); err != nil {
+			log.Printf("[Relay] 通知对方加入失败: Room=%s, Role=%s, err=%v", code, role, err)
 		}
-
-		// 通知对方断开
-		var peer *RelayClient
-		if role == "sender" {
-			peer = room.Receiver
-		} else {
-			peer = room.Sender
-		}
-
-		// 如果房间空了，清理
-		isEmpty := room.Sender == nil && room.Receiver == nil
-		room.mu.Unlock()
-
-		if peer != nil {
-			peer.mu.Lock()
-			peer.Connection.WriteJSON(map[string]interface{}{
-				"type":      "relay-peer-left",
-				"peer_role": role,
-			})
-			peer.mu.Unlock()
-		}
-
-		if isEmpty {
-			rs.roomsMux.Lock()
-			delete(rs.rooms, code)
-			rs.roomsMux.Unlock()
-			log.Printf("[Relay] 清理空的中继房间: %s", code)
-		}
-
-		log.Printf("[Relay] 客户端断开中继: ID=%s, Room=%s", client.ID, code)
-	}()
+	}
 
 	// 消息转发循环 - 带统计日志
 	var textMsgCount, binaryMsgCount int64
@@ -222,7 +370,15 @@ func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Requ
 
 	log.Printf("[Relay] ▶ 开始消息转发: Room=%s, Role=%s", code, role)
 
+	defer startHeartbeat(conn, socketPingInterval, socketTimeout)()
+	lastRead := time.Now()
 	for {
+		// A paced frame can block this reader longer than the pong deadline.
+		// Give a busy reader time to consume queued control frames on return.
+		if time.Since(lastRead) >= socketPingInterval {
+			lastRead = time.Now()
+			_ = conn.SetReadDeadline(lastRead.Add(socketTimeout))
+		}
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
@@ -230,9 +386,28 @@ func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Requ
 			}
 			break
 		}
+		if msgType == websocket.TextMessage && isReservedRelayPeerText(data) {
+			log.Printf("[Relay] 丢弃客户端伪造的服务端控制消息: Room=%s, Role=%s", code, role)
+			continue
+		}
 
 		dataLen := int64(len(data))
+		if role == "sender" {
+			var policyErr error
+			switch msgType {
+			case websocket.TextMessage:
+				policyErr = client.filePolicy.acceptText(data)
+			case websocket.BinaryMessage:
+				policyErr = client.filePolicy.acceptBinary(data)
+			}
+			if policyErr != nil {
+				log.Printf("[Relay] 拒绝文件协议违规: Room=%s, Role=%s, err=%v", code, role, policyErr)
+				rs.rejectRelayClient(client, relayErrorFilePolicy, "文件数据不符合中继传输协议")
+				break
+			}
+		}
 
+		business := true
 		// 统计消息类型
 		if msgType == websocket.TextMessage {
 			textMsgCount++
@@ -244,6 +419,7 @@ func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Requ
 				Channel string `json:"channel"`
 			}
 			if json.Unmarshal(data, &peek) == nil {
+				business = peek.Type != "relay-ping" && peek.Type != "relay-pong" && peek.Type != "ping" && peek.Type != "pong"
 				log.Printf("[Relay] 📨 转发文本消息: Room=%s, %s→%s, type=%s, channel=%s, size=%d bytes",
 					code, role, peerRole(role), peek.Type, peek.Channel, dataLen)
 			} else {
@@ -254,37 +430,27 @@ func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Requ
 			binaryMsgCount++
 			totalBinaryBytes += dataLen
 
-			// 二进制消息只在每 10 个包或每 5 秒输出一次摘要，避免日志过多
-			if binaryMsgCount%10 == 1 || time.Since(lastLogTime) > 5*time.Second {
+			// 热路径只按时间输出聚合摘要；按包数记录会在高速局域网传输时制造大量日志 I/O。
+			if time.Since(lastLogTime) >= 5*time.Second {
 				log.Printf("[Relay] 📦 转发二进制数据: Room=%s, %s→%s, size=%d bytes (累计: %d 包, %s)",
 					code, role, peerRole(role), dataLen, binaryMsgCount, formatBytes(totalBinaryBytes))
 				lastLogTime = time.Now()
 			}
 		}
 
-		// 获取对方客户端
-		room.mu.Lock()
-		var peer *RelayClient
-		if role == "sender" {
-			peer = room.Receiver
-		} else {
-			peer = room.Sender
+		peer, active := activeRelayPeer(room, client)
+		if !active {
+			log.Printf("[Relay] 过期中继客户端停止转发: Room=%s, Role=%s", code, role)
+			break
 		}
-		room.mu.Unlock()
 
 		if peer == nil {
 			log.Printf("[Relay] ⚠ 对方不在线，丢弃消息: Room=%s, Role=%s, size=%d bytes", code, role, dataLen)
 			continue
 		}
 
-		// 直接转发消息（文本或二进制）
-		peer.mu.Lock()
-		err = peer.Connection.WriteMessage(msgType, data)
-		peer.mu.Unlock()
-
-		if err != nil {
-			log.Printf("[Relay] ❌ 转发消息失败: Room=%s, %s→%s, err=%v", code, role, peerRole(role), err)
-			break
+		if !rs.forwardFrame(signalRoom, room, client, peer, msgType, data, business) {
+			return
 		}
 	}
 
@@ -293,6 +459,73 @@ func (rs *RelayService) HandleRelayWebSocket(w http.ResponseWriter, r *http.Requ
 		code, role, elapsed.Round(time.Second),
 		textMsgCount, formatBytes(totalTextBytes),
 		binaryMsgCount, formatBytes(totalBinaryBytes))
+}
+
+// Keep the room alive while a validated frame waits for its share of the
+// global rate limit. Never hold a room lock while pacing or writing.
+func (rs *RelayService) forwardFrame(signal *WebRTCRoom, room *RelayRoom, client, peer *RelayClient, msgType int, data []byte, business bool) bool {
+	if business {
+		signal.relayInFlight.Add(1)
+		defer signal.relayInFlight.Add(-1)
+	}
+	var err error
+	dataLen := len(data)
+	var finish func(bool)
+	if ops := rs.webrtcService.Ops; ops != nil {
+		if !ops.paceFrame(int64(dataLen), client.closed) {
+			return false
+		}
+		if current, ok := activeRelayPeer(room, client); !ok || current != peer {
+			return false
+		}
+		finish, err = ops.reserve(int64(dataLen))
+		if err != nil {
+			rs.rejectRelayClient(client, "relay-quota", "中继配额不足或计量不可用")
+			return false
+		}
+	}
+	err = peer.writeMessage(msgType, data)
+	if finish != nil {
+		finish(err == nil)
+	}
+	if err != nil {
+		log.Printf("[Relay] ❌ 转发消息失败: Room=%s, %s→%s, err=%v", room.Code, client.Role, peerRole(client.Role), err)
+		return true
+	}
+	if business {
+		signal.lastRelay.Store(time.Now().UnixNano())
+	}
+	return true
+}
+
+func (rs *RelayService) rejectRelayClient(client *RelayClient, code, message string) {
+	if err := client.writeJSON(serverControlMessage("error", map[string]interface{}{
+		"code":    code,
+		"error":   message,
+		"message": message,
+	})); err != nil {
+		log.Printf("[Relay] 发送中继错误失败: code=%s, err=%v", code, err)
+	}
+	client.closeWith(websocket.ClosePolicyViolation, message)
+}
+
+func activeRelayPeer(room *RelayRoom, client *RelayClient) (*RelayClient, bool) {
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	if client.Role == "sender" {
+		if room.Sender != client {
+			return nil, false
+		}
+		return room.Receiver, true
+	}
+	if room.Receiver != client {
+		return nil, false
+	}
+	return room.Sender, true
+}
+
+func logRelayRequest(r *http.Request) {
+	log.Printf("[Relay] 收到中继 WebSocket 连接请求: path=%s", r.URL.Path)
 }
 
 // peerRole 返回对方角色名

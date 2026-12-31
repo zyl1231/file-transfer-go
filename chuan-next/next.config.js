@@ -9,9 +9,9 @@ const nextConfig = {
 
   // 环境变量配置
   env: {
-    GO_BACKEND_URL: process.env.GO_BACKEND_URL,
     NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
     NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
+    NEXT_PUBLIC_BACKEND_PORT: process.env.NEXT_PUBLIC_BACKEND_PORT,
     NEXT_PUBLIC_WS_URL: process.env.NEXT_PUBLIC_WS_URL,
   },
   
@@ -29,11 +29,44 @@ const nextConfig = {
 
   // 重写规则 - 仅在非静态导出模式下启用
   ...(!process.env.NEXT_EXPORT && {
-    async rewrites() {
+    async redirects() {
+      const site = (process.env.CHUAN_WEBSITE_URL || 'http://localhost:3001').replace(/\/+$/, '');
       return [
+        { source: '/official', destination: site + '/', permanent: false },
+        { source: '/official/help', destination: site + '/help/', permanent: false },
+        { source: '/help', destination: site + '/help/', permanent: false },
+      ];
+    },
+    async rewrites() {
+      const goBackend = process.env.GO_BACKEND_URL || 'http://localhost:8080';
+      return [
+        { source: '/api/appearance', destination: `${goBackend}/api/appearance` },
+        { source: '/api/close-room', destination: `${goBackend}/api/close-room` },
+        { source: '/api/presence', destination: `${goBackend}/api/presence` },
+        { source: '/api/demo-mode', destination: `${goBackend}/api/demo-mode` },
+        {
+          source: '/api/dashboard/:path*',
+          destination: `${goBackend}/api/dashboard/:path*`,
+        },
+        {
+          source: '/api/features',
+          destination: `${goBackend}/api/features`,
+        },
+        {
+          source: '/api/ice-servers',
+          destination: `${goBackend}/api/ice-servers`,
+        },
+        {
+          source: '/api/security-config',
+          destination: `${goBackend}/api/security-config`,
+        },
+        {
+          source: '/api/audit/report',
+          destination: `${goBackend}/api/audit/report`,
+        },
         {
           source: '/api/proxy/:path*',
-          destination: `${process.env.GO_BACKEND_URL}/api/:path*`,
+          destination: `${goBackend}/api/:path*`,
         },
       ]
     },

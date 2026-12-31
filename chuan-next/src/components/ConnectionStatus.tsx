@@ -1,263 +1,67 @@
-import React from 'react';
+import { ChevronDown, CircleAlert, Clock3, Link2, LoaderCircle, Radio, Unplug, Waypoints } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useWebRTCStore } from '@/hooks/index';
+import { connectionStatusView } from '@/hooks/connection/connectionStatusView';
 
 interface ConnectionStatusProps {
-  // 房间信息 - 只需要这个基本信息
   currentRoom?: { code: string; role: 'sender' | 'receiver' } | null;
-  // 样式类名
   className?: string;
-  // 紧凑模式
   compact?: boolean;
-  // 内联模式 - 只返回状态文本，不包含UI结构
   inline?: boolean;
 }
 
-// 连接状态枚举
-const getConnectionStatus = (connection: { isWebSocketConnected?: boolean; isPeerConnected?: boolean; isConnecting?: boolean; error?: string | null; transportMode?: string }, currentRoom: { code: string; role: 'sender' | 'receiver' } | null) => {
-  const isWebSocketConnected = connection?.isWebSocketConnected || false;
-  const isPeerConnected = connection?.isPeerConnected || false;
-  const isConnecting = connection?.isConnecting || false;
-  const error = connection?.error || null;
-  const transportMode = connection?.transportMode || 'p2p';
-
-  if (error) {
-    return {
-      type: 'error' as const,
-      message: '连接失败',
-      detail: error,
-    };
-  }
-
-  if (isConnecting) {
-    return {
-      type: 'connecting' as const,
-      message: '正在连接',
-      detail: transportMode === 'relay' ? '正在建立中继连接...' : '建立房间连接中...',
-    };
-  }
-
-  if (!currentRoom) {
-    return {
-      type: 'disconnected' as const,
-      message: '未连接',
-      detail: '尚未创建房间',
-    };
-  }
-
-  // 如果有房间信息但WebSocket未连接，且不是正在连接状态
-  if (!isWebSocketConnected && !isConnecting) {
-    return {
-      type: 'connecting' as const,
-      message: '连接中',
-      detail: '正在建立WebSocket连接...',
-    };
-  }
-
-  if (isWebSocketConnected && !isPeerConnected) {
-    return {
-      type: 'room-ready' as const,
-      message: '房间已创建',
-      detail: '等待对方加入并建立P2P连接...',
-    };
-  }
-
-  if (isWebSocketConnected && isPeerConnected) {
-    if (transportMode === 'relay') {
-      return {
-        type: 'connected-relay' as const,
-        message: '服务器中继连接',
-        detail: 'P2P不可用，已自动切换到服务器中继传输',
-      };
-    }
-    return {
-      type: 'connected' as const,
-      message: 'P2P连接成功',
-      detail: '可以开始传输',
-    };
-  }
-
-  return {
-    type: 'unknown' as const,
-    message: '状态未知',
-    detail: '',
-  };
+const tones = {
+  connected: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+  'connected-relay': 'border-blue-200 bg-blue-50 text-blue-800',
+  'connected-unknown': 'border-indigo-200 bg-indigo-50 text-indigo-800',
+  idle: 'border-slate-200 bg-slate-50 text-slate-600',
+  waiting: 'border-amber-200 bg-amber-50 text-amber-900',
+  error: 'border-red-200 bg-red-50 text-red-800',
 };
 
-// 状态颜色映射
-const getStatusColor = (type: string) => {
-  switch (type) {
-    case 'connected':
-      return 'text-green-600';
-    case 'connected-relay':
-      return 'text-blue-600';
-    case 'connecting':
-    case 'room-ready':
-      return 'text-yellow-600';
-    case 'error':
-      return 'text-red-600';
-    case 'disconnected':
-    case 'unknown':
-    default:
-      return 'text-gray-500';
-  }
-};
-
-// 状态图标
-const StatusIcon = ({ type, className = 'w-3 h-3' }: { type: string; className?: string }) => {
-  const iconClass = cn('inline-block', className);
-
-  switch (type) {
-    case 'connected':
-      return <div className={cn(iconClass, 'bg-green-500 rounded-full')} />;
-    case 'connected-relay':
-      return <div className={cn(iconClass, 'bg-blue-500 rounded-full')} />;
-    case 'connecting':
-    case 'room-ready':
-      return (
-        <div className={cn(iconClass, 'bg-yellow-500 rounded-full animate-pulse')} />
-      );
-    case 'error':
-      return <div className={cn(iconClass, 'bg-red-500 rounded-full')} />;
-    case 'disconnected':
-    case 'unknown':
-    default:
-      return <div className={cn(iconClass, 'bg-gray-400 rounded-full')} />;
-  }
-};
-
-// 获取连接状态文字描述
-const getConnectionStatusText = (connection: { isWebSocketConnected?: boolean; isPeerConnected?: boolean; isConnecting?: boolean; error?: string | null; transportMode?: string }) => {
-  const isWebSocketConnected = connection?.isWebSocketConnected || false;
-  const isPeerConnected = connection?.isPeerConnected || false;
-  const isConnecting = connection?.isConnecting || false;
-  const error = connection?.error || null;
-  const transportMode = connection?.transportMode || 'p2p';
-  
-  const wsStatus = isWebSocketConnected ? 'WS已连接' : 'WS未连接';
-  const modeLabel = transportMode === 'relay' ? '中继' : 'P2P';
-  const rtcStatus = isPeerConnected ? `${modeLabel}已连接` : 
-    isWebSocketConnected ? `${modeLabel}等待连接` : `${modeLabel}未连接`;
-  
-  if (error) {
-    return `${wsStatus} ${rtcStatus} - 连接失败`;
-  }
-  
-  if (isConnecting) {
-    return `${wsStatus} ${rtcStatus} - 连接中`;
-  }
-  
-  if (isPeerConnected) {
-    if (transportMode === 'relay') {
-      return `${wsStatus} ${rtcStatus} - 服务器中继`;
-    }
-    return `${wsStatus} ${rtcStatus} - P2P连接成功`;
-  }
-  
-  return `${wsStatus} ${rtcStatus}`;
-};
-
-export function ConnectionStatus(props: ConnectionStatusProps) {
-  const { currentRoom, className, compact = false, inline = false } = props;
-  
-  // 使用全局WebRTC状态
-  const webrtcState = useWebRTCStore();
-  
-  // 创建connection对象以兼容现有代码
-  const connection = {
-    isWebSocketConnected: webrtcState.isWebSocketConnected,
-    isPeerConnected: webrtcState.isPeerConnected,
-    isConnecting: webrtcState.isConnecting,
-    error: webrtcState.error,
-    transportMode: webrtcState.transportMode,
-  };
-  
-  const isConnected = webrtcState.isWebSocketConnected && webrtcState.isPeerConnected;
-  
-  // 如果是内联模式，只返回状态文字
-  if (inline) {
-    return <span className={cn('text-sm text-slate-600', className)}>{getConnectionStatusText(connection)}</span>;
-  }
-  
-  const status = getConnectionStatus(connection, currentRoom ?? null);
-  const isRelay = webrtcState.transportMode === 'relay';
-
-  if (compact) {
-    return (
-      <div className={cn('flex items-center', className)}>
-        {/* 竖线分割 */}
-        <div className="w-px h-12 bg-slate-200 mx-4"></div>
-        
-        {/* 连接状态指示器 */}
-        <div className="flex items-center gap-3 text-sm">
-          <div className="flex items-center gap-1.5">
-            <StatusIcon 
-              type={connection.isWebSocketConnected ? 'connected' : 'disconnected'} 
-              className="w-2.5 h-2.5" 
-            />
-            <span className="text-sm text-slate-600 font-medium">WS</span>
-          </div>
-          <span className="text-slate-300 font-medium">|</span>
-          <div className="flex items-center gap-1.5">
-            <StatusIcon 
-              type={connection.isPeerConnected ? (isRelay ? 'connected-relay' : 'connected') : 'disconnected'} 
-              className="w-2.5 h-2.5" 
-            />
-            <span className="text-sm text-slate-600 font-medium">{isRelay ? '中继' : 'RTC'}</span>
-          </div>
-        </div>
-      </div>
-    );
-  }
+export function ConnectionStatus({ currentRoom, className, compact, inline }: ConnectionStatusProps) {
+  const state = useWebRTCStore();
+  const { title, detail, tone } = connectionStatusView(state, currentRoom?.role);
+  const route = state.routeSnapshot;
+  const showICE = currentRoom && state.isPeerConnected && state.transportMode === 'p2p'
+    && route.kind.startsWith('p2p-') && route.localCandidateType && route.remoteCandidateType;
+  const relay = tone === 'connected-unknown' && state.transportMode === 'relay';
+  const busy = tone === 'waiting' && !state.isPeerConnected && state.connectionPhase !== 'waiting-peer';
+  const Icon = {
+    connected: Link2,
+    'connected-relay': Waypoints,
+    'connected-unknown': relay ? Waypoints : Radio,
+    idle: Unplug,
+    waiting: busy ? LoaderCircle : state.isPeerConnected ? CircleAlert : Clock3,
+    error: CircleAlert,
+  }[tone];
+  const badge = (
+    <span role="status" aria-atomic="true" title={detail || undefined}
+      className={cn('inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[13px] font-medium leading-5',
+        tones[relay ? 'connected-relay' : tone])}>
+      <Icon size={14} aria-hidden className={cn('shrink-0', busy && 'motion-safe:animate-spin')} />
+      {title}
+    </span>
+  );
+  if (inline || compact) return <span className={cn('inline-flex', className)}>{badge}</span>;
 
   return (
-    <div className={cn(className)}>
-      <div className="space-y-2">
-        {/* 主要状态 */}
-        <div className={cn('font-medium text-sm', getStatusColor(status.type))}>
-          {status.message}
-        </div>
-        <div className="text-xs text-muted-foreground">
-          {status.detail}
-        </div>
-
-        {/* 详细连接状态 */}
-        <div className="flex items-center gap-4 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500 font-medium">WS</span>
-            <StatusIcon 
-              type={connection.isWebSocketConnected ? 'connected' : 'disconnected'} 
-              className="w-2.5 h-2.5" 
-            />
-            <span className={cn(
-              connection.isWebSocketConnected ? 'text-green-600' : 'text-slate-500'
-            )}>
-              {connection.isWebSocketConnected ? '已连接' : '未连接'}
-            </span>
+    <div className={cn('flex min-w-0 max-w-full flex-col items-end gap-1 text-right text-xs leading-4 text-slate-600', className)}>
+      {badge}
+      {detail && <p className="max-w-64 [overflow-wrap:anywhere]">{detail}</p>}
+      {showICE && (
+        <details className="group max-w-full">
+          <summary className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 tabular-nums hover:text-blue-700 focus-visible:outline-blue-600">
+            {route.currentRttMs != null ? `RTT ${Number(route.currentRttMs.toFixed(1))} ms` : '连接详情'}
+            <ChevronDown aria-hidden className="size-3 group-open:rotate-180" />
+          </summary>
+          <div className="mt-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left leading-5">
+            <div>ICE · {route.candidateProtocol?.toUpperCase() ?? '协议未知'}</div>
+            <div>本端 {route.localCandidateType} · 对端 {route.remoteCandidateType}</div>
+            {state.serverNetworkHint.sameEgress && detail !== '同一公网出口' && <div>同一公网出口</div>}
           </div>
-          
-          <span className="text-slate-300">|</span>
-          
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500 font-medium">{isRelay ? '中继' : 'RTC'}</span>
-            <StatusIcon 
-              type={connection.isPeerConnected ? (isRelay ? 'connected-relay' : 'connected') : 'disconnected'} 
-              className="w-2.5 h-2.5" 
-            />
-            <span className={cn(
-              connection.isPeerConnected 
-                ? (isRelay ? 'text-blue-600' : 'text-green-600') 
-                : 'text-slate-500'
-            )}>
-              {connection.isPeerConnected 
-                ? (isRelay ? '中继已连接' : '已连接') 
-                : '未连接'}
-            </span>
-          </div>
-        </div>
-
-      </div>
+        </details>
+      )}
     </div>
   );
 }
-

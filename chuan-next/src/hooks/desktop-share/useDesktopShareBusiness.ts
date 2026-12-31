@@ -1,6 +1,11 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import type { WebRTCConnection } from '../connection/types';
+import { reportAudit } from '@/lib/audit-report';
 import { useSharedWebRTCManager } from '../connection/useSharedWebRTCManager';
+import { createRoomWithPassword } from '../settings/useSecurityConfig';
+import {
+  waitForPeerConnectionReady,
+  waitForStableSignaling,
+} from './peerConnectionWaiters';
 
 interface DesktopShareState {
   isSharing: boolean;
@@ -12,9 +17,28 @@ interface DesktopShareState {
   isWaitingForPeer: boolean;  // 新增：是否等待对方连接
 }
 
-export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
-  const internalConnection = useSharedWebRTCManager();
-  const webRTC = externalConnection ?? internalConnection;
+export function useDesktopShareBusiness() {
+  const webRTC = useSharedWebRTCManager();
+  const {
+    addTrack,
+    connect,
+    createOfferNow,
+    disconnect,
+    error: webRTCError,
+    getPeerConnection,
+    isConnected,
+    isConnecting,
+    isPeerConnected,
+    isWebSocketConnected,
+    registerTrackHandler,
+    removeTrack,
+    setRelayFallbackAllowed,
+    transportMode,
+  } = webRTC;
+  useEffect(() => {
+    setRelayFallbackAllowed(false);
+    return () => setRelayFallbackAllowed(true);
+  }, [setRelayFallbackAllowed]);
   const [state, setState] = useState<DesktopShareState>({
     isSharing: false,
     isViewing: false,
@@ -28,10 +52,28 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const currentSenderRef = useRef<RTCRtpSender | null>(null);
+  const stopSharingRef = useRef<() => Promise<void>>(async () => {});
+  const trackEndedCleanupRef = useRef<(() => void) | null>(null);
+
+  const clearTrackEndedListeners = useCallback(() => {
+    trackEndedCleanupRef.current?.();
+    trackEndedCleanupRef.current = null;
+  }, []);
 
   const updateState = useCallback((updates: Partial<DesktopShareState>) => {
     setState(prev => ({ ...prev, ...updates }));
   }, []);
+
+  useEffect(() => {
+    if (!webRTC.closedRoomCode || (!state.isViewing && webRTC.closedRoomCode !== state.connectionCode)) return;
+    clearTrackEndedListeners();
+    localStreamRef.current?.getTracks().forEach(track => track.stop());
+    localStreamRef.current = null;
+    updateState({
+      connectionCode: '', isWaitingForPeer: false, isViewing: false, isSharing: false,
+      localStream: null, remoteStream: null, error: webRTCError,
+    });
+  }, [clearTrackEndedListeners, state.connectionCode, state.isViewing, updateState, webRTC.closedRoomCode, webRTCError]);
 
   // 处理远程流
   const handleRemoteStream = useCallback((stream: MediaStream) => {
@@ -45,7 +87,6 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
   }, [updateState]);
 
   // 设置远程轨道处理器（始终监听，支持与语音通话并存）
-  const registerTrackHandler = webRTC.registerTrackHandler;
   useEffect(() => {
     const unsubscribe = registerTrackHandler('desktop-share', (event: RTCTrackEvent) => {
       // 只处理视频轨道，音频由 VoiceChat 处理
@@ -108,23 +149,19 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
   const setupVideoSending = useCallback(async (stream: MediaStream) => {
     console.log('[DesktopShare] 🎬 开始设置视频轨道发送...');
     
+    const pc = getPeerConnection();
+
     // 检查P2P连接状态
-    if (!webRTC.isPeerConnected) {
+    if (!isPeerConnected) {
       console.warn('[DesktopShare] ⚠️ P2P连接尚未完全建立，等待连接稳定...');
-      // 等待连接稳定
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      
-      // 再次检查
-      if (!webRTC.isPeerConnected) {
-        console.error('[DesktopShare] ❌ P2P连接仍未建立，无法开始媒体传输');
-        throw new Error('P2P连接尚未建立');
-      }
+      if (!pc) throw new Error('P2P连接尚未建立');
+      await waitForPeerConnectionReady(pc);
     }
     
     // 移除之前的轨道（如果存在）
     if (currentSenderRef.current) {
       console.log('[DesktopShare] 🗑️ 移除之前的视频轨道');
-      webRTC.removeTrack(currentSenderRef.current);
+      removeTrack(currentSenderRef.current);
       currentSenderRef.current = null;
     }
     
@@ -134,7 +171,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
     if (videoTrack) {
       console.log('[DesktopShare] 📹 添加视频轨道:', videoTrack.id, videoTrack.readyState);
-      const videoSender = webRTC.addTrack(videoTrack, stream);
+      const videoSender = addTrack(videoTrack, stream);
       if (videoSender) {
         currentSenderRef.current = videoSender;
         console.log('[DesktopShare] ✅ 视频轨道添加成功');
@@ -149,7 +186,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
     if (audioTrack) {
       try {
         console.log('[DesktopShare] 🎵 添加音频轨道:', audioTrack.id, audioTrack.readyState);
-        const audioSender = webRTC.addTrack(audioTrack, stream);
+        const audioSender = addTrack(audioTrack, stream);
         if (audioSender) {
           console.log('[DesktopShare] ✅ 音频轨道添加成功');
         } else {
@@ -166,7 +203,6 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
     console.log('[DesktopShare] ✅ 桌面共享轨道添加完成，开始重新协商');
     
     // 获取PeerConnection实例以便调试
-    const pc = webRTC.getPeerConnection();
     if (pc) {
       console.log('[DesktopShare] 🔍 当前连接状态:', {
         connectionState: pc.connectionState,
@@ -176,18 +212,16 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       });
     }
     
-    // 等待一小段时间确保轨道完全添加
-    await new Promise(resolve => setTimeout(resolve, 500));
-    
     // 创建新的offer包含媒体轨道
     console.log('[DesktopShare] 📨 创建包含媒体轨道的新offer进行重新协商');
-    const success = await webRTC.createOfferNow();
+    const success = await createOfferNow();
     if (success) {
       console.log('[DesktopShare] ✅ 媒体轨道重新协商成功');
       
-      // 等待重新协商完成
+      // 等待浏览器明确进入 stable，而不是依赖固定 sleep 猜测协商是否完成。
       console.log('[DesktopShare] ⏳ 等待重新协商完成...');
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (!pc) throw new Error('PeerConnection 不可用');
+      await waitForStableSignaling(pc);
       
       // 检查连接状态
       if (pc) {
@@ -205,49 +239,50 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
     // 监听流结束事件（用户停止共享）
     const handleStreamEnded = () => {
       console.log('[DesktopShare] 🛑 用户停止了屏幕共享');
-      stopSharing();
+      void stopSharingRef.current();
     };
 
+    clearTrackEndedListeners();
     videoTrack?.addEventListener('ended', handleStreamEnded);
     audioTrack?.addEventListener('ended', handleStreamEnded);
 
-    return () => {
+    const cleanup = () => {
       videoTrack?.removeEventListener('ended', handleStreamEnded);
       audioTrack?.removeEventListener('ended', handleStreamEnded);
+      if (trackEndedCleanupRef.current === cleanup) {
+        trackEndedCleanupRef.current = null;
+      }
     };
-  }, [webRTC]);
+    trackEndedCleanupRef.current = cleanup;
+    return cleanup;
+  }, [addTrack, clearTrackEndedListeners, createOfferNow, getPeerConnection, isPeerConnected, removeTrack]);
 
-  // 创建房间 - 统一使用后端生成房间码
-  const createRoomFromBackend = useCallback(async (): Promise<string> => {
-    const response = await fetch('/api/create-room', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({}),
-    });
-
-    const data = await response.json();
+  // 创建房间 - 统一使用后端生成房间码（支持密码）
+  const createRoomFromBackend = useCallback(async (password?: string): Promise<string> => {
+    const data = await createRoomWithPassword(password || '', 'desktop_share');
     
-    if (!response.ok) {
-      throw new Error(data.error || '创建房间失败');
+    if (!data.success) {
+      if (data.password_required) {
+        throw Object.assign(new Error(data.message || '需要密码'), { passwordRequired: true, serverMessage: data.message });
+      }
+      throw new Error(data.message || '创建房间失败');
     }
 
-    return data.code;
+    return data.code!;
   }, []);
 
   // 创建房间（只建立连接，等待对方加入）
-  const createRoom = useCallback(async (): Promise<string> => {
+  const createRoom = useCallback(async (password?: string): Promise<string> => {
     try {
       updateState({ error: null, isWaitingForPeer: false });
 
-      // 从后端获取房间代码
-      const roomCode = await createRoomFromBackend();
+      // 从后端获取房间代码（带密码验证）
+      const roomCode = await createRoomFromBackend(password);
       console.log('[DesktopShare] 🚀 创建桌面共享房间，代码:', roomCode);
 
       // 建立WebRTC连接（作为发送方）
       console.log('[DesktopShare] 📡 正在建立WebRTC连接...');
-      await webRTC.connect(roomCode, 'sender');
+      await connect(roomCode, 'sender');
       console.log('[DesktopShare] ✅ WebSocket连接已建立');
 
       updateState({
@@ -263,18 +298,18 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       updateState({ error: errorMessage, connectionCode: '', isWaitingForPeer: false });
       throw error;
     }
-  }, [webRTC, createRoomFromBackend, updateState]);
+  }, [connect, createRoomFromBackend, updateState]);
 
   // 开始桌面共享（在接收方加入后）
   const startSharing = useCallback(async (): Promise<void> => {
     try {
       // 中继模式不支持媒体流传输
-      if (webRTC.transportMode === 'relay') {
+      if (transportMode === 'relay') {
         throw new Error('当前为中继模式，不支持桌面共享。桌面共享需要 P2P 直连，请检查网络环境后重试');
       }
 
       // 检查P2P连接状态（与switchDesktop保持一致）
-      if (!webRTC.isPeerConnected) {
+      if (!isPeerConnected) {
         throw new Error('P2P连接未建立');
       }
 
@@ -294,6 +329,9 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 设置新的视频发送 - 与switchDesktop保持一致
       await setupVideoSending(stream);
+      if (state.connectionCode) reportAudit({
+        room_code: state.connectionCode, role: 'sender', feature_type: 'desktop_share', action: 'desktop_share_start',
+      });
       console.log('[DesktopShare] ✅ 桌面共享开始完成');
 
       updateState({
@@ -310,22 +348,23 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       
       // 清理资源
       if (localStreamRef.current) {
+        clearTrackEndedListeners();
         localStreamRef.current.getTracks().forEach(track => track.stop());
         localStreamRef.current = null;
       }
       
       throw error;
     }
-  }, [webRTC, getDesktopStream, setupVideoSending, updateState]);
+  }, [clearTrackEndedListeners, getDesktopStream, isPeerConnected, setupVideoSending, state.connectionCode, transportMode, updateState]);
 
   // 切换桌面共享（重新选择屏幕）
   const switchDesktop = useCallback(async (): Promise<void> => {
     try {
-      if (webRTC.transportMode === 'relay') {
+      if (transportMode === 'relay') {
         throw new Error('当前为中继模式，不支持桌面共享');
       }
 
-      if (!webRTC.isPeerConnected) {
+      if (!isPeerConnected) {
         throw new Error('P2P连接未建立');
       }
 
@@ -341,6 +380,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       
       // 停止之前的流
       if (localStreamRef.current) {
+        clearTrackEndedListeners();
         localStreamRef.current.getTracks().forEach(track => track.stop());
       }
       
@@ -359,7 +399,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       updateState({ error: errorMessage });
       throw error;
     }
-  }, [webRTC, state.isSharing, getDesktopStream, setupVideoSending, updateState]);
+  }, [clearTrackEndedListeners, getDesktopStream, isPeerConnected, setupVideoSending, state.isSharing, transportMode, updateState]);
 
   // 停止桌面共享
   const stopSharing = useCallback(async (): Promise<void> => {
@@ -368,6 +408,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 停止本地流
       if (localStreamRef.current) {
+        clearTrackEndedListeners();
         localStreamRef.current.getTracks().forEach(track => {
           track.stop();
           console.log('[DesktopShare] 停止轨道:', track.kind);
@@ -377,12 +418,12 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 移除发送器
       if (currentSenderRef.current) {
-        webRTC.removeTrack(currentSenderRef.current);
+        removeTrack(currentSenderRef.current);
         currentSenderRef.current = null;
       }
 
       // 断开WebRTC连接
-      webRTC.disconnect();
+      disconnect();
 
       updateState({
         isSharing: false,
@@ -398,7 +439,11 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       console.error('[DesktopShare] 停止共享失败:', error);
       updateState({ error: errorMessage });
     }
-  }, [webRTC, updateState]);
+  }, [clearTrackEndedListeners, disconnect, removeTrack, updateState]);
+
+  useEffect(() => {
+    stopSharingRef.current = stopSharing;
+  }, [stopSharing]);
 
   // 重置桌面共享到初始状态（让用户重新选择桌面）
   const resetSharing = useCallback(async (): Promise<void> => {
@@ -407,6 +452,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 停止本地流
       if (localStreamRef.current) {
+        clearTrackEndedListeners();
         localStreamRef.current.getTracks().forEach(track => {
           track.stop();
           console.log('[DesktopShare] 停止轨道:', track.kind);
@@ -416,7 +462,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 移除发送器
       if (currentSenderRef.current) {
-        webRTC.removeTrack(currentSenderRef.current);
+        removeTrack(currentSenderRef.current);
         currentSenderRef.current = null;
       }
 
@@ -434,7 +480,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       console.error('[DesktopShare] 重置共享失败:', error);
       updateState({ error: errorMessage });
     }
-  }, [webRTC, updateState]);
+  }, [clearTrackEndedListeners, removeTrack, updateState]);
 
   // 加入桌面共享观看
   const joinSharing = useCallback(async (code: string): Promise<void> => {
@@ -444,15 +490,11 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       // 连接WebRTC
       console.log('[DesktopShare] 🔗 正在连接WebRTC作为接收方...');
-      await webRTC.connect(code, 'receiver');
+      await connect(code, 'receiver');
       console.log('[DesktopShare] ✅ WebRTC连接建立完成');
 
-      // 等待连接完全建立
-      console.log('[DesktopShare] ⏳ 等待连接稳定...');
-      await new Promise(resolve => setTimeout(resolve, 1000));
-
       // 检查连接状态
-      const pc = webRTC.getPeerConnection();
+      const pc = getPeerConnection();
       if (pc) {
         console.log('[DesktopShare] 🔍 连接状态:', {
           connectionState: pc.connectionState,
@@ -463,21 +505,13 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
 
       updateState({ isViewing: true });
       console.log('[DesktopShare] 👁️ 已进入桌面共享观看模式，等待接收流...');
-      
-      // 设置一个超时检查，如果长时间没有收到流，输出警告
-      setTimeout(() => {
-        if (!state.remoteStream) {
-          console.warn('[DesktopShare] ⚠️ 长时间未收到远程流，可能存在连接问题');
-          // 可以在这里添加一些恢复逻辑，比如尝试重新连接
-        }
-      }, 10000); // 10秒后检查
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : '加入桌面共享失败';
       console.error('[DesktopShare] ❌ 加入观看失败:', error);
       updateState({ error: errorMessage, isViewing: false });
       throw error;
     }
-  }, [webRTC, updateState, state.remoteStream]);
+  }, [connect, getPeerConnection, updateState]);
 
   // 停止观看桌面共享
   const stopViewing = useCallback(async (): Promise<void> => {
@@ -485,7 +519,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       console.log('[DesktopShare] 停止观看桌面共享');
 
       // 断开WebRTC连接
-      webRTC.disconnect();
+      disconnect();
 
       updateState({
         isViewing: false,
@@ -499,7 +533,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
       console.error('[DesktopShare] 停止观看失败:', error);
       updateState({ error: errorMessage });
     }
-  }, [webRTC, updateState]);
+  }, [disconnect, updateState]);
 
   // 设置远程视频元素引用
   const setRemoteVideoRef = useCallback((videoElement: HTMLVideoElement | null) => {
@@ -512,11 +546,12 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
   // 清理资源
   useEffect(() => {
     return () => {
+      clearTrackEndedListeners();
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach(track => track.stop());
       }
     };
-  }, []);
+  }, [clearTrackEndedListeners]);
 
   return {
     // 状态
@@ -527,14 +562,14 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
     localStream: state.localStream,
     error: state.error,
     isWaitingForPeer: state.isWaitingForPeer,
-    isConnected: webRTC.isConnected,
-    isConnecting: webRTC.isConnecting,
-    isWebSocketConnected: webRTC.isWebSocketConnected,
-    isPeerConnected: webRTC.isPeerConnected,
+    isConnected,
+    isConnecting,
+    isWebSocketConnected,
+    isPeerConnected,
     // 新增：表示是否可以开始共享（WebSocket已连接且有房间代码且非中继模式）
-    canStartSharing: webRTC.isWebSocketConnected && !!state.connectionCode && webRTC.transportMode !== 'relay',
+    canStartSharing: isWebSocketConnected && !!state.connectionCode && transportMode !== 'relay',
     // 传输模式
-    transportMode: webRTC.transportMode,
+    transportMode,
 
     // 方法
     createRoom,        // 创建房间
@@ -547,7 +582,7 @@ export function useDesktopShareBusiness(externalConnection?: WebRTCConnection) {
     setRemoteVideoRef,
 
     // WebRTC连接状态
-    webRTCError: webRTC.error,
+    webRTCError,
     
     // 暴露WebRTC连接对象
     webRTCConnection: webRTC,

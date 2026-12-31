@@ -14,6 +14,8 @@ import (
 type Config struct {
 	Port        int
 	FrontendDir string
+	DemoMode    bool
+	DataDir     string
 }
 
 // loadEnvFile 加载环境变量文件
@@ -27,31 +29,31 @@ func loadEnvFile(filename string) error {
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		
+
 		// 跳过空行和注释行
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		
+
 		// 解析 KEY=VALUE 格式
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) == 2 {
 			key := strings.TrimSpace(parts[0])
 			value := strings.TrimSpace(parts[1])
-			
+
 			// 移除值两端的引号
 			if (strings.HasPrefix(value, "\"") && strings.HasSuffix(value, "\"")) ||
-			   (strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'")) {
+				(strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'")) {
 				value = value[1 : len(value)-1]
 			}
-			
+
 			// 只有当环境变量不存在时才设置
 			if os.Getenv(key) == "" {
 				os.Setenv(key, value)
 			}
 		}
 	}
-	
+
 	return scanner.Err()
 }
 
@@ -63,7 +65,12 @@ func showHelp() {
 	fmt.Println("    .chuan.env             - 自动加载的配置文件")
 	fmt.Println("  环境变量:")
 	fmt.Println("    PORT=8080              - 服务器监听端口")
+	fmt.Println("    CHUAN_WEBSITE_URL       - 独立官网根地址，帮助页位于其 help/ 目录")
 	fmt.Println("    FRONTEND_DIR=/path     - 外部前端文件目录 (可选)")
+	fmt.Println("    CHUAN_DATA_DIR=./data   - 数据库和初始密码保存目录")
+	fmt.Println("    CHUAN_ADMIN_PASSWORD   - 首次启动/旧默认密码迁移时使用，12–72 字节；未设置则生成随机密码")
+	fmt.Println("    DEMO_MODE=true         - 演示模式，管理后台只读 (可选)")
+	fmt.Println("    CHUAN_OPEN_BROWSER=false - 禁止启动后自动打开浏览器 (可选)")
 	fmt.Println("  命令行参数:")
 	flag.PrintDefaults()
 	fmt.Println("")
@@ -104,9 +111,18 @@ func loadConfig() *Config {
 	config := &Config{
 		Port:        *port,
 		FrontendDir: os.Getenv("FRONTEND_DIR"),
+		DemoMode:    os.Getenv("DEMO_MODE") == "true",
+		DataDir:     getDataDir(),
 	}
 
 	return config
+}
+
+func getDataDir() string {
+	if dir := strings.TrimSpace(os.Getenv("CHUAN_DATA_DIR")); dir != "" {
+		return dir
+	}
+	return "data"
 }
 
 // logConfig 记录配置信息

@@ -8,23 +8,11 @@ export interface IceServerConfig {
   type: 'stun' | 'turn';
   enabled: boolean;
   isDefault?: boolean; // 标记是否为默认服务器
+  isRemote?: boolean; // 标记是否来自后端下发
 }
 
-const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
-  {
-    id: 'easyvoip-stun',
-    urls: 'stun:stun.easyvoip.com:3478',
-    type: 'stun',
-    enabled: true,
-    isDefault: true,
-  },
-   {
-    id: 'miwifi-stun',
-    urls: 'stun:stun.miwifi.com:3478',
-    type: 'stun',
-    enabled: true,
-    isDefault: true,
-  },
+// 硬编码的兜底默认配置（仅在后端不可用时使用）
+const FALLBACK_ICE_SERVERS: IceServerConfig[] = [
   {
     id: 'google-stun-1',
     urls: 'stun:stun.l.google.com:19302',
@@ -39,50 +27,61 @@ const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
     enabled: true,
     isDefault: true,
   },
-  {
-    id: 'twilio-stun',
-    urls: 'stun:global.stun.twilio.com:3478',
-    type: 'stun',
-    enabled: true,
-    isDefault: true,
-  }
 ];
 
 const STORAGE_KEY = 'webrtc-ice-servers-config-090901';
+const LEGACY_REMOTE_CACHE_KEY = 'webrtc-ice-servers-remote-cache';
+
+export function clearLegacyRemoteIceCache(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(LEGACY_REMOTE_CACHE_KEY);
+  } catch { /* ignore */ }
+}
 
 export function useIceServersConfig() {
   const [iceServers, setIceServers] = useState<IceServerConfig[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  // 加载配置
-  const loadConfig = useCallback(() => {
+  // 加载本地用户自定义配置
+  const loadLocalConfig = useCallback((): IceServerConfig[] | null => {
+    clearLegacyRemoteIceCache();
     try {
       const savedConfig = localStorage.getItem(STORAGE_KEY);
       if (savedConfig) {
         const parsed = JSON.parse(savedConfig);
-        // 确保所有服务器都有isDefault属性
-        const serversWithDefaults = parsed.map((server: any) => ({
-          ...server,
-          isDefault: server.isDefault !== undefined ? server.isDefault : 
-            DEFAULT_ICE_SERVERS.some(defaultServer => defaultServer.id === server.id)
-        }));
-        setIceServers(serversWithDefaults);
-      } else {
-        setIceServers(DEFAULT_ICE_SERVERS);
+        if (!Array.isArray(parsed)) return null;
+        const customServers = parsed.filter((server: IceServerConfig) => !server.isRemote);
+        if (customServers.length !== parsed.length) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(customServers));
+        }
+        return customServers;
       }
     } catch (error) {
       console.error('加载ICE服务器配置失败:', error);
-      setIceServers(DEFAULT_ICE_SERVERS);
+    }
+    return null;
+  }, []);
+
+  // 加载配置
+  const loadConfig = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const local = loadLocalConfig();
+      setIceServers([...FALLBACK_ICE_SERVERS, ...(local || [])]);
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [loadLocalConfig]);
 
-  // 保存配置
+  // 保存本地配置（只保存用户自定义的）
   const saveConfig = useCallback((servers: IceServerConfig[]) => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(servers));
+      // 将所有服务器保存到 state
       setIceServers(servers);
+      // 只将用户自定义的保存到 localStorage
+      const customServers = servers.filter(s => !s.isRemote);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(customServers));
     } catch (error) {
       console.error('保存ICE服务器配置失败:', error);
       throw new Error('保存配置失败');
@@ -119,10 +118,12 @@ export function useIceServersConfig() {
     saveConfig(updatedServers);
   }, [iceServers, saveConfig]);
 
-  // 恢复默认配置
+  // 恢复默认配置（远程下发仅存在于活动会话内存中）
   const resetToDefault = useCallback(() => {
-    saveConfig(DEFAULT_ICE_SERVERS);
-  }, [saveConfig]);
+    localStorage.removeItem(STORAGE_KEY);
+    clearLegacyRemoteIceCache();
+    setIceServers(FALLBACK_ICE_SERVERS);
+  }, []);
 
   // 获取WebRTC格式的配置
   const getWebRTCConfig = useCallback((): RTCIceServer[] => {
@@ -186,66 +187,53 @@ export function useIceServersConfig() {
     getWebRTCConfig,
     validateServer,
     saveConfig,
+    loadConfig,
   };
 }
 
 // 独立的函数，用于在非React组件中获取ICE服务器配置
-export function getIceServersConfig(): RTCIceServer[] {
+export function getIceServersConfig(sessionServers: readonly RTCIceServer[] | null = null): RTCIceServer[] {
   if (typeof window === 'undefined') {
-    // 服务器端默认配置
-    return [
+    return sessionServers && sessionServers.length > 0 ? [...sessionServers] : [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
     ];
   }
 
+  const toRTCServers = (servers: IceServerConfig[]): RTCIceServer[] =>
+    servers.filter(s => s.enabled).map(s => {
+      const rtc: RTCIceServer = { urls: s.urls };
+      if (s.username) rtc.username = s.username;
+      if (s.credential) rtc.credential = s.credential;
+      return rtc;
+    });
+
+  clearLegacyRemoteIceCache();
+
+  // 加载用户自定义配置
+  let customList: IceServerConfig[] = [];
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) {
-      // 返回默认配置的WebRTC格式
-      return DEFAULT_ICE_SERVERS
-        .filter(server => server.enabled)
-        .map(server => {
-          const rtcServer: RTCIceServer = {
-            urls: server.urls,
-          };
-          
-          if (server.username) {
-            rtcServer.username = server.username;
-          }
-          
-          if (server.credential) {
-            rtcServer.credential = server.credential;
-          }
-          
-          return rtcServer;
-        });
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        customList = parsed.filter((server: IceServerConfig) => !server.isRemote);
+        if (customList.length !== parsed.length) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(customList));
+        }
+      }
     }
+  } catch { /* ignore */ }
 
-    const iceServers: IceServerConfig[] = JSON.parse(saved);
-    return iceServers
-      .filter(server => server.enabled)
-      .map(server => {
-        const rtcServer: RTCIceServer = {
-          urls: server.urls,
-        };
-        
-        if (server.username) {
-          rtcServer.username = server.username;
-        }
-        
-        if (server.credential) {
-          rtcServer.credential = server.credential;
-        }
-        
-        return rtcServer;
-      });
-  } catch (error) {
-    console.error('获取ICE服务器配置失败:', error);
-    // 发生错误时返回默认配置
-    return [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ];
+  const sessionList = sessionServers && sessionServers.length > 0
+    ? [...sessionServers]
+    : FALLBACK_ICE_SERVERS.filter(server => server.enabled).map(server => ({ urls: server.urls }));
+  const allServers = [...sessionList, ...toRTCServers(customList)];
+
+  if (allServers.length > 0) {
+    return allServers;
   }
+
+  // 全部失败时的兜底
+  return FALLBACK_ICE_SERVERS.filter(s => s.enabled).map(s => ({ urls: s.urls }));
 }

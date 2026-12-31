@@ -1,7 +1,11 @@
 package main
 
 import (
+	"log"
 	"os"
+
+	"chuan/internal/database"
+	authMw "chuan/internal/middleware"
 )
 
 func main() {
@@ -17,8 +21,21 @@ func main() {
 	// 记录配置信息
 	logConfig(config)
 
+	// 设置演示模式
+	authMw.DemoModeEnabled = config.DemoMode
+	if config.DemoMode {
+		log.Println("⚠️ 当前为演示环境，管理后台只读")
+	}
+
+	// 初始化数据库
+	if err := database.Init(config.DataDir); err != nil {
+		log.Fatalf("❌ 数据库初始化失败: %v", err)
+	}
+	defer database.Close()
+
 	// 设置路由
-	router := setupRouter()
+	router, stopOperations := setupRouter()
+	defer stopOperations()
 
 	// 运行服务器（包含启动和优雅关闭）
 	RunServer(config, router)

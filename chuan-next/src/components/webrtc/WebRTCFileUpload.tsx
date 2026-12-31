@@ -2,13 +2,13 @@
 
 import React, { useState, useRef, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
-import { Upload, FileText, Image, Video, Music, Archive, X } from 'lucide-react';
+import { Upload, FileText, Image as ImageIcon, Video, Music, Archive, X } from 'lucide-react';
 import RoomInfoDisplay from '@/components/RoomInfoDisplay';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import type { FileInfo } from '@/types';
 
 const getFileIcon = (mimeType: string) => {
-  if (mimeType.startsWith('image/')) return <Image className="w-5 h-5 text-white" />;
+  if (mimeType.startsWith('image/')) return <ImageIcon className="w-5 h-5 text-white" />;
   if (mimeType.startsWith('video/')) return <Video className="w-5 h-5 text-white" />;
   if (mimeType.startsWith('audio/')) return <Music className="w-5 h-5 text-white" />;
   if (mimeType.includes('zip') || mimeType.includes('rar')) return <Archive className="w-5 h-5 text-white" />;
@@ -34,15 +34,14 @@ const formatSpeed = (bytesPerSecond: number): string => {
 
 const formatETA = (seconds: number): string => {
   if (seconds <= 0 || !isFinite(seconds)) return '--';
-  if (seconds < 60) return `${Math.ceil(seconds)}秒`;
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60);
-    const s = Math.ceil(seconds % 60);
-    return `${m}分${s > 0 ? s + '秒' : ''}`;
+  const total = Math.max(0, Math.ceil(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
-  const h = Math.floor(seconds / 3600);
-  const m = Math.ceil((seconds % 3600) / 60);
-  return `${h}时${m > 0 ? m + '分' : ''}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 };
 
 interface WebRTCFileUploadProps {
@@ -126,7 +125,7 @@ export function WebRTCFileUpload({
     return (
       <div className="space-y-6">
         {/* 功能标题 */}
-        <div className="flex items-center justify-between mb-6">
+        <div className="transfer-heading mb-4 sm:mb-6">
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-gradient-to-br from-blue-500 to-indigo-500 rounded-xl flex items-center justify-center">
               <Upload className="w-5 h-5 text-white" />
@@ -152,8 +151,8 @@ export function WebRTCFileUpload({
           onClick={handleClick}
         >
           <div className={`transition-all duration-300 ${isDragOver ? 'scale-110' : ''}`}>
-            <div className="w-16 h-16 sm:w-20 sm:h-20 mx-auto mb-4 sm:mb-6 bg-gradient-to-br from-blue-100 to-indigo-100 rounded-full flex items-center justify-center">
-              <Upload className={`w-8 h-8 sm:w-10 sm:h-10 transition-colors duration-300 ${
+            <div className="w-12 h-12 sm:w-16 sm:h-16 md:w-20 md:h-20 mx-auto mb-3 sm:mb-4 md:mb-6 bg-gradient-to-br from-blue-100 to-indigo-100 rounded-full flex items-center justify-center">
+              <Upload className={`w-6 h-6 sm:w-8 sm:h-8 md:w-10 md:h-10 transition-colors duration-300 ${
                 isDragOver ? 'text-blue-600' : 'text-slate-400'
               }`} />
             </div>
@@ -187,7 +186,7 @@ export function WebRTCFileUpload({
       {/* 文件列表 */}
       <div>
         {/* 功能标题和状态 */}
-        <div className="flex items-center justify-between mb-6">
+        <div className="transfer-heading mb-4 sm:mb-6">
           {/* 标题部分 */}
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-gradient-to-br from-emerald-500 to-teal-500 rounded-xl flex items-center justify-center flex-shrink-0">
@@ -207,9 +206,8 @@ export function WebRTCFileUpload({
 
         <div className="space-y-3 mb-4 sm:mb-6">
           {selectedFiles.map((file, index) => {
-            // 查找对应的文件信息（包含状态和进度）
-            const fileInfo = fileList.find(f => f.name === file.name && f.size === file.size);
-            const isTransferringThisFile = fileInfo?.status === 'downloading';
+            // 选择状态管理器保证 File 与 FileInfo 使用同一稳定顺序/ID 绑定。
+            const fileInfo = fileList[index];
             const currentProgress = fileInfo?.progress || 0;
             const fileStatus = fileInfo?.status || 'ready';
             const currentSpeed = fileInfo?.speed;
@@ -249,7 +247,7 @@ export function WebRTCFileUpload({
                     size="sm"
                     onClick={() => removeFile(index)}
                     disabled={disabled || fileStatus === 'downloading'}
-                    className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-500 hover:bg-red-50 transition-all duration-200 flex-shrink-0 ml-2 disabled:opacity-50"
+                    className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 text-slate-400 hover:text-red-500 hover:bg-red-50 transition-all duration-200 flex-shrink-0 ml-2 disabled:opacity-50"
                   >
                     <X className="w-4 h-4" />
                   </Button>
@@ -258,18 +256,12 @@ export function WebRTCFileUpload({
                 {/* 传输进度条 */}
                 {(fileStatus === 'downloading' || fileStatus === 'completed') && currentProgress > 0 && (
                   <div className="px-3 sm:px-4 pb-3 sm:pb-4">
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center text-xs text-slate-600">
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center text-[11px] sm:text-xs text-slate-600">
                         <span>{fileStatus === 'downloading' ? '正在发送...' : '发送完成'}</span>
-                        <div className="flex items-center space-x-3">
-                          {fileStatus === 'downloading' && currentSpeed != null && currentSpeed > 0 && (
-                            <span className="text-orange-600 font-medium">{formatSpeed(currentSpeed)}</span>
-                          )}
-                          {fileStatus === 'downloading' && currentEta != null && currentEta > 0 && (
-                            <span className="text-slate-500">剩余 {formatETA(currentEta)}</span>
-                          )}
-                          <span className="font-medium">{currentProgress.toFixed(1)}%</span>
-                        </div>
+                        <span className="inline-flex items-center justify-center tabular-nums font-mono text-[11px] sm:text-xs font-semibold text-slate-700 bg-slate-100 rounded-md px-2 py-0.5 min-w-[56px]">
+                          {currentProgress.toFixed(1)}%
+                        </span>
                       </div>
                       <div className="w-full bg-slate-200 rounded-full h-2">
                         <div 
@@ -281,6 +273,20 @@ export function WebRTCFileUpload({
                           style={{ width: `${currentProgress}%` }}
                         ></div>
                       </div>
+                      {fileStatus === 'downloading' && (
+                        <div className="flex items-center gap-2 tabular-nums font-mono text-[11px] sm:text-xs">
+                          {currentSpeed != null && currentSpeed > 0 && (
+                            <span className="inline-flex items-center bg-orange-50 text-orange-600 px-2 py-0.5 rounded-md min-w-[78px] justify-center">
+                              {formatSpeed(currentSpeed)}
+                            </span>
+                          )}
+                          {currentEta != null && currentEta > 0 && (
+                            <span className="inline-flex items-center bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md min-w-[70px] justify-center">
+                              {formatETA(currentEta)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -344,14 +350,15 @@ export function WebRTCFileUpload({
             </>
           )}
           
-          <Button
-            variant="outline"
-            onClick={onReset}
-            disabled={disabled}
-            className="px-6 py-3 rounded-xl border-red-300 text-red-600 hover:bg-red-50"
-          >
-            关闭房间
-          </Button>
+          {pickupCode && (
+            <Button
+              variant="outline"
+              onClick={onReset}
+              className="px-6 py-3 rounded-xl border-red-300 text-red-600 hover:bg-red-50"
+            >
+              关闭房间
+            </Button>
+          )}
         </div>
       </div>
 

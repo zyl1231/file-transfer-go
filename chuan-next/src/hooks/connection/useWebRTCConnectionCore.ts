@@ -1,34 +1,62 @@
 
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useMemo } from 'react';
+import { applyRemoteDescription } from './remoteNegotiation';
+import { createCandidatePublisher } from './hostFirstIce';
 import { getWsUrl } from '@/lib/config';
+import { reportAudit } from '@/lib/audit-report';
 import { getIceServersConfig } from '../settings/useIceServersConfig';
-import { WebRTCStateManager } from '../ui/webRTCStore';
+import { type WebRTCState, WebRTCStateManager } from '../ui/webRTCStore';
 import { WebRTCDataChannelManager } from './useWebRTCDataChannelManager';
 import { WebRTCTrackManager } from './useWebRTCTrackManager';
+import {
+  WEBRTC_PROTOCOL_VERSION,
+  type RelayPeerListener,
+  type WebRTCSessionReadyPayload,
+} from './types';
+import {
+  initialSignalingLifecycleState,
+  roomConnectionState,
+  transitionSignalingLifecycle,
+} from './signalingLifecycle';
+import {
+  FAILED_FALLBACK_GRACE_MS,
+  ICE_DISCONNECTED_GRACE_MS,
+  P2P_CONNECTING_TIMEOUT_MS,
+  PEER_CONNECTED_GUARD_MS,
+  SIGNALING_CONNECT_TIMEOUT_MS,
+  SENDER_RECONNECT_WINDOW_MS,
+} from './connectionPolicy';
+import { isCurrentSocketEvent } from './socketEventAdmission';
+import { StaleSessionIceConfigError } from './sessionIceConfig';
+import {
+  relayShutdownPublicationPatch,
+  shutdownCurrentTransport,
+  type RelayShutdownCause,
+} from '../../lib/transfer/transportEpoch';
+import { parseBoundedControlMessage } from '../../lib/transfer/controlMessage';
+import {
+  isReservedServerControlType,
+  isTrustedServerControlMessage,
+} from './serverControl';
+import {
+  SignalingAttemptCancelledError,
+  SignalingOpenWaiter,
+} from './signalingOpenWaiter';
+import { createConnectionCoreRuntime, type ConnectionCoreRuntime } from './connectionCoreRuntime';
+import type {
+  ActiveSignalingAttempt,
+  ConnectionPhase,
+  FallbackReason,
+  RelayFallbackInterceptor,
+  RelayShutdownResult,
+  SignalingMessage,
+  WebRTCConnectionCore,
+} from './connectionCoreTypes';
+import { useConnectionRouteLifecycle } from './useConnectionRouteLifecycle';
+import { useRelayConnection } from './useRelayConnection';
+import { useRelayFallbackInitiator } from './useRelayFallbackInitiator';
 
-/**
- * WebRTC 核心连接管理器
- * 负责基础的 WebRTC 连接管理，支持 P2P → WS Relay 自动降级
- */
-export interface WebRTCConnectionCore {
-  // 连接到房间
-  connect: (roomCode: string, role: 'sender' | 'receiver') => Promise<void>;
-  
-  // 断开连接
-  disconnect: (shouldNotifyDisconnect?: boolean) => void;
-  
-  // 重试连接
-  retry: () => Promise<void>;
-  
-  // 获取 PeerConnection 实例
-  getPeerConnection: () => RTCPeerConnection | null;
-  
-  // 获取 WebSocket 实例
-  getWebSocket: () => WebSocket | null;
-  
-  // 获取当前房间信息
-  getCurrentRoom: () => { code: string; role: 'sender' | 'receiver' } | null;
-}
+export type { RelayFallbackInterceptor, WebRTCConnectionCore } from './connectionCoreTypes';
 
 /**
  * WebRTC 核心连接管理 Hook
@@ -37,38 +65,321 @@ export interface WebRTCConnectionCore {
 export function useWebRTCConnectionCore(
   stateManager: WebRTCStateManager,
   dataChannelManager: WebRTCDataChannelManager,
-  trackManager: WebRTCTrackManager
+  trackManager: WebRTCTrackManager,
+  routeLifecycleState: Pick<
+    WebRTCState,
+    'isPeerConnected' | 'transportMode' | 'transferActive'
+  >,
 ): WebRTCConnectionCore {
-  const wsRef = useRef<WebSocket | null>(null);
-  const pcRef = useRef<RTCPeerConnection | null>(null);
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // Only the originating page holds this credential. Never put it in a link or persistent storage.
+  const senderSession = useRef<{
+    token: string;
+    deadline: number;
+    delay: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const cancelCandidates = useRef<(() => void) | null>(null);
+  const runtimeRef = useRef<ConnectionCoreRuntime | null>(null);
+  if (!runtimeRef.current) runtimeRef.current = createConnectionCoreRuntime();
+  const {
+    wsRef,
+    pcRef,
+    signalingOpenWaiterRef,
+    relayTokenRef,
+    protocolVersionRef,
+    signalingLifecycleRef,
+    signalingAttempts,
+    sessionIceConfigs,
+    peerConnectionCreations,
+    routeObserver,
+    routePublicationAuthority,
+    currentRoom,
+    isUserDisconnecting,
+    relayWsRef,
+    authenticatedRelayWsRef,
+    relayRouteAttemptRef,
+    relayPeerReadyRef,
+    relayNetworkHintRef,
+    relayMaxMessageBytesRef,
+    isRelayFallbackInProgress,
+    p2pFailureTimeout,
+    iceDisconnectedTimeout,
+    pendingRelayDecision,
+    initiateRelayFallbackRef,
+    relayFallbackInterceptorRef,
+    p2pFailedNotifyRef,
+    p2pFailureHandled,
+    peerConnectedTimeout,
+    p2pSuccessReported,
+    p2pFailedReported,
+    wsFallbackSuccessReported,
+    fallbackGraceTimeoutRef,
+    relayConnectTimeoutRef,
+    pendingFallbackReasonRef,
+  } = runtimeRef.current;
 
-  // 当前连接的房间信息
-  const currentRoom = useRef<{ code: string; role: 'sender' | 'receiver' } | null>(null);
-  
-  // 用于跟踪是否是用户主动断开连接
-  const isUserDisconnecting = useRef<boolean>(false);
-  
-  // 中继降级相关
-  const relayWsRef = useRef<WebSocket | null>(null);
-  const isRelayFallbackInProgress = useRef<boolean>(false);
-  const p2pFailureTimeout = useRef<NodeJS.Timeout | null>(null);
-  const iceDisconnectedTimeout = useRef<NodeJS.Timeout | null>(null);
-  // 标记是否已经发送过 relay-request（避免重复发送）
-  const relayRequestSent = useRef<boolean>(false);
-  // 通过 ref 避免闭包捕获过时的 initiateRelayFallback
-  const initiateRelayFallbackRef = useRef<() => void>(() => {});
-  // 全局保底超时：peer-joined 后 N 秒内 isPeerConnected 仍为 false 则降级
-  const peerConnectedTimeout = useRef<NodeJS.Timeout | null>(null);
+  const {
+    isRelayCandidateReady,
+    isRelayRouteAuthoritative,
+    publishAuthorizedConnectionRoute,
+    resetConnectionRoute,
+    revokeRoutePublication,
+  } = useConnectionRouteLifecycle(
+    runtimeRef.current,
+    stateManager,
+    dataChannelManager,
+    routeLifecycleState,
+  );
+
+  const setConnectionPhase = useCallback((phase: ConnectionPhase) => {
+    if (stateManager.getState().connectionPhase !== phase) stateManager.updateState({ connectionPhase: phase });
+  }, [stateManager]);
+
+  const clearPendingRelayFallback = useCallback(() => {
+    if (fallbackGraceTimeoutRef.current) {
+      clearTimeout(fallbackGraceTimeoutRef.current);
+      fallbackGraceTimeoutRef.current = null;
+    }
+    pendingFallbackReasonRef.current = null;
+  }, [fallbackGraceTimeoutRef, pendingFallbackReasonRef]);
+
+  const requestRelayFallback = useCallback((reason: FallbackReason, graceMs: number = 0) => {
+    if (!dataChannelManager.canFallbackToRelay()) {
+      clearPendingRelayFallback();
+      const currentState = stateManager.getState();
+      if (currentState.transportMode === 'p2p' && !isUserDisconnecting.current
+        && (!currentState.isPeerConnected || dataChannelManager.getChannelState() !== 'open')) {
+        stateManager.updateState({
+          isConnected: false, isPeerConnected: false, isConnecting: false, canRetry: true,
+          error: dataChannelManager.hasEstablishedP2P
+            ? 'P2P 连接已中断，传输已暂停；重连后可从已确认的断点恢复'
+            : 'P2P 连接未能建立，请重试',
+        });
+      }
+      return;
+    }
+    const relayActive = stateManager.getState().transportMode === 'relay';
+
+    if (
+      pendingRelayDecision.current
+      || isRelayFallbackInProgress.current
+      || p2pFailureHandled.current
+    ) {
+      console.log('[ConnectionCore] ⏭️ 降级已发起/进行中/已处理，跳过:', reason);
+      return;
+    }
+    if (isUserDisconnecting.current || relayActive) {
+      console.log('[ConnectionCore] ⏭️ 当前不允许降级，跳过:', reason);
+      return;
+    }
+
+    const currentState = stateManager.getState();
+    if (currentState.transportMode === 'relay') {
+      return;
+    }
+    if (currentState.isPeerConnected && currentState.connectionPhase === 'p2p-ready') {
+      console.log('[ConnectionCore] ⏭️ P2P 已稳定连接，忽略降级请求:', reason);
+      return;
+    }
+
+    const fallbackScope = signalingAttempts.capturePeerScope();
+    if (!fallbackScope) {
+      console.log('[ConnectionCore] ⏭️ 没有当前 P2P 生命周期，忽略降级请求:', reason);
+      return;
+    }
+
+    pendingFallbackReasonRef.current = reason;
+
+    if (graceMs > 0) {
+      if (fallbackGraceTimeoutRef.current) {
+        console.log('[ConnectionCore] ⏳ 已有降级宽限期在等待，沿用当前计划:', pendingFallbackReasonRef.current);
+        return;
+      }
+      console.log(`[ConnectionCore] ⏳ 安排降级宽限期 ${graceMs}ms, reason=${reason}`);
+      const fallbackRoom = currentRoom.current;
+      fallbackGraceTimeoutRef.current = setTimeout(() => {
+        fallbackGraceTimeoutRef.current = null;
+        if (
+          currentRoom.current !== fallbackRoom
+          || !signalingAttempts.isPeerScopeCurrent(fallbackScope)
+          || wsRef.current !== fallbackScope.socket
+          || pcRef.current !== fallbackScope.peer
+        ) return;
+        const latestState = stateManager.getState();
+        const pendingReason = pendingFallbackReasonRef.current;
+        pendingFallbackReasonRef.current = null;
+
+        if (pendingReason !== reason) {
+          return;
+        }
+        const latestRelayActive = stateManager.getState().transportMode === 'relay';
+        if (isUserDisconnecting.current || latestRelayActive) {
+          return;
+        }
+        if (latestState.transportMode === 'relay' || latestState.isPeerConnected) {
+          console.log('[ConnectionCore] ✅ 宽限期内 P2P 已恢复，取消降级:', reason);
+          return;
+        }
+
+        console.log('[ConnectionCore] ⏰ 宽限期结束，执行中继降级:', reason);
+        initiateRelayFallbackRef.current();
+      }, graceMs);
+      return;
+    }
+
+    console.log('[ConnectionCore] 🚨 立即执行中继降级:', reason);
+    initiateRelayFallbackRef.current();
+  }, [
+    clearPendingRelayFallback,
+    dataChannelManager,
+    currentRoom,
+    fallbackGraceTimeoutRef,
+    initiateRelayFallbackRef,
+    isRelayFallbackInProgress,
+    isUserDisconnecting,
+    p2pFailureHandled,
+    pcRef,
+    pendingFallbackReasonRef,
+    pendingRelayDecision,
+    signalingAttempts,
+    stateManager,
+    wsRef,
+  ]);
+
+  const queueRemoteIceCandidate = useCallback((
+    attempt: ActiveSignalingAttempt,
+    ws: WebSocket,
+    pc: RTCPeerConnection,
+    candidate: RTCIceCandidateInit,
+  ) => {
+    if (!signalingAttempts.queueCandidate(attempt, ws, pc, candidate)) return false;
+    console.log(`[ConnectionCore] 📝 缓存远端 ICE 候选，等待远端描述: ${attempt.pendingCandidates.length}`);
+    return true;
+  }, [signalingAttempts]);
+
+  const flushPendingRemoteCandidates = useCallback(async (
+    attempt: ActiveSignalingAttempt,
+    ws: WebSocket,
+    pc: RTCPeerConnection,
+  ) => {
+    if (!signalingAttempts.isCurrent(attempt, ws, pc) || !pc.remoteDescription) {
+      return;
+    }
+
+    const pendingCandidates = signalingAttempts.takeCandidates(attempt, ws, pc);
+    if (!pendingCandidates.length) {
+      return;
+    }
+
+    console.log(`[ConnectionCore] 📥 补加缓存的远端 ICE 候选: ${pendingCandidates.length}`);
+
+    for (const candidate of pendingCandidates) {
+      if (!signalingAttempts.isCurrent(attempt, ws, pc)) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        if (!signalingAttempts.isCurrent(attempt, ws, pc)) return;
+      } catch (error) {
+        if (!signalingAttempts.isCurrent(attempt, ws, pc)) return;
+        console.warn('[ConnectionCore] ⚠️ 补加缓存 ICE 候选失败:', error);
+      }
+    }
+  }, [signalingAttempts]);
+
+  const reportConnectionAudit = useCallback((action: string, featureType: string) => {
+    const room = currentRoom.current;
+    if (!room) return;
+    reportAudit({
+      room_code: room.code,
+      role: room.role,
+      feature_type: featureType,
+      action,
+    });
+  }, [currentRoom]);
+
+  const isRelayActive = useCallback(() => {
+    return isRelayRouteAuthoritative();
+  }, [isRelayRouteAuthoritative]);
+
+  const shutdownRelaySocket = useCallback((
+    expectedRelay?: WebSocket,
+    cause: RelayShutdownCause = 'preserve',
+  ): RelayShutdownResult => {
+    const activeRelay = relayWsRef.current;
+    const activeRouteAttempt = signalingAttempts.capture();
+    const stateBeforeShutdown = stateManager.getState();
+    const shutdown = shutdownCurrentTransport(
+      relayWsRef,
+      expectedRelay,
+      (relayWs) => dataChannelManager.closeRelay(relayWs),
+      (relayWs) => {
+        if (relayWs.readyState < WebSocket.CLOSING) {
+          relayWs.close();
+        }
+      },
+      () => {
+        if (relayConnectTimeoutRef.current) {
+          clearTimeout(relayConnectTimeoutRef.current);
+          relayConnectTimeoutRef.current = null;
+        }
+      },
+    );
+
+    if (!shutdown) return { shutdown: false, wasPublished: false };
+    const wasAuthenticated = authenticatedRelayWsRef.current === activeRelay;
+    if (wasAuthenticated) {
+      authenticatedRelayWsRef.current = null;
+    }
+    relayRouteAttemptRef.current = null;
+    relayPeerReadyRef.current = false;
+    relayNetworkHintRef.current = null;
+    relayMaxMessageBytesRef.current = null;
+
+    if (wasAuthenticated && stateBeforeShutdown.transportMode !== 'relay') {
+      publishAuthorizedConnectionRoute(activeRouteAttempt, {
+        type: 'network-hint',
+        source: 'relay',
+        admitted: true,
+        value: stateBeforeShutdown.serverNetworkHint,
+        relayReady: false,
+      });
+    }
+
+    const publicationPatch = relayShutdownPublicationPatch(stateBeforeShutdown, cause);
+    if (publicationPatch) {
+      stateManager.updateState(publicationPatch);
+      if (activeRouteAttempt) revokeRoutePublication(activeRouteAttempt);
+      resetConnectionRoute('teardown');
+    }
+    return {
+      shutdown: true,
+      wasPublished: stateBeforeShutdown.transportMode === 'relay',
+    };
+  }, [
+    dataChannelManager,
+    authenticatedRelayWsRef,
+    publishAuthorizedConnectionRoute,
+    relayConnectTimeoutRef,
+    relayMaxMessageBytesRef,
+    relayNetworkHintRef,
+    relayPeerReadyRef,
+    relayRouteAttemptRef,
+    relayWsRef,
+    resetConnectionRoute,
+    revokeRoutePublication,
+    signalingAttempts,
+    stateManager,
+  ]);
 
   // 清理连接
-  const cleanup = useCallback((shouldNotifyDisconnect: boolean = false) => {
+  const cleanup = useCallback((shouldNotifyDisconnect: boolean = false, preserveTransportSelection = false) => {
     console.log('[ConnectionCore] 清理连接, 是否发送断开通知:', shouldNotifyDisconnect);
-    
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
-      timeoutRef.current = null;
-    }
+    revokeRoutePublication();
+    routeObserver.stop();
+    signalingAttempts.invalidate();
+    sessionIceConfigs.clear();
+    peerConnectionCreations.clear();
+    signalingOpenWaiterRef.current?.cancel();
+    signalingOpenWaiterRef.current = null;
     
     if (p2pFailureTimeout.current) {
       clearTimeout(p2pFailureTimeout.current);
@@ -85,304 +396,236 @@ export function useWebRTCConnectionCore(
       peerConnectedTimeout.current = null;
     }
 
+    if (fallbackGraceTimeoutRef.current) {
+      clearTimeout(fallbackGraceTimeoutRef.current);
+      fallbackGraceTimeoutRef.current = null;
+    }
+
+    cancelCandidates.current?.();
     // 先清除降级回调，防止后续 PC.close() 触发旧 DataChannel 的 onclose 误触发降级
     dataChannelManager.setFallbackCallback(null);
 
+    // 清理 DataChannel（移除事件处理器），防止 PC.close() 触发旧 DC 的 onerror/onclose
+    dataChannelManager.cleanupChannel();
+    if (!preserveTransportSelection) dataChannelManager.resetTransportSelection();
+
     if (pcRef.current) {
-      pcRef.current.close();
+      const pc = pcRef.current;
       pcRef.current = null;
+      pc.onicecandidate = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ontrack = null;
+      pc.close();
     }
+    trackManager.setPeerConnection(null);
 
     // 关闭中继连接
-    dataChannelManager.closeRelay();
-    if (relayWsRef.current) {
-      relayWsRef.current.close();
-      relayWsRef.current = null;
+    const relayShutdown = shutdownRelaySocket();
+    if (!relayShutdown.shutdown && relayConnectTimeoutRef.current) {
+      clearTimeout(relayConnectTimeoutRef.current);
+      relayConnectTimeoutRef.current = null;
     }
     isRelayFallbackInProgress.current = false;
-    relayRequestSent.current = false;
+    pendingRelayDecision.current = null;
+    p2pFailedNotifyRef.current?.('dismiss');
+    relayTokenRef.current = null;
+    protocolVersionRef.current = WEBRTC_PROTOCOL_VERSION;
+    signalingLifecycleRef.current = initialSignalingLifecycleState();
+    p2pFailureHandled.current = false;
 
-    // 在清理 WebSocket 之前发送断开通知
-    if (shouldNotifyDisconnect && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(JSON.stringify({ 
-          type: 'disconnection', 
-          payload: { reason: '用户主动断开' }
-        }));
-        console.log('[ConnectionCore] 📤 清理时已通知对方断开连接');
-      } catch (error) {
-        console.warn('[ConnectionCore] 清理时发送断开通知失败:', error);
+    const session = senderSession.current;
+    if (session?.timer) {
+      clearTimeout(session.timer);
+      session.timer = null;
+    }
+    if (!preserveTransportSelection) senderSession.current = null;
+
+    const room = currentRoom.current;
+    if (shouldNotifyDisconnect && room?.role === 'sender') {
+      // A retry socket isn't authenticated until session-ready arrives.
+      let sent = false;
+      if (!session?.deadline && wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'room-close' }));
+          sent = true;
+        } catch { /* Fall back to an authenticated request during teardown. */ }
+      }
+      if (!sent && session) {
+        void fetch('/api/close-room', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: room.code, resumeToken: session.token }),
+          keepalive: true,
+        }).catch(() => { /* Offline: server-side heartbeat and grace period still apply. */ });
       }
     }
 
     if (wsRef.current) {
-      wsRef.current.close();
+      const signalingWs = wsRef.current;
       wsRef.current = null;
+      signalingWs.onopen = null;
+      signalingWs.onmessage = null;
+      signalingWs.onerror = null;
+      signalingWs.onclose = null;
+      signalingWs.close();
     }
+    trackManager.setWebSocket(null);
 
     currentRoom.current = null;
-    // 注意：不在此处重置 isUserDisconnecting，
-    // 因为 ws.onclose 是异步触发的，需要保持标志直到 onclose 处理完毕
-  }, [dataChannelManager]);
-
-  // ===== 连接到中继服务器（实际的 WS 连接逻辑） =====
-  const connectToRelay = useCallback(() => {
-    const room = currentRoom.current;
-    if (!room) {
-      console.warn('[ConnectionCore] 没有房间信息，无法连接中继');
-      return;
-    }
-
-    if (isRelayFallbackInProgress.current) {
-      console.log('[ConnectionCore] ⏭️ 中继连接已在进行中，跳过');
-      return;
-    }
-
-    if (isUserDisconnecting.current) {
-      console.log('[ConnectionCore] 用户正在主动断开，跳过中继');
-      return;
-    }
-
-    isRelayFallbackInProgress.current = true;
-    console.log('[ConnectionCore] 🔄 连接到中继服务器...');
-    
-    // 更新状态：正在降级
+    p2pSuccessReported.current = false;
+    p2pFailedReported.current = false;
+    wsFallbackSuccessReported.current = false;
+    pendingFallbackReasonRef.current = null;
+    resetConnectionRoute('teardown');
     stateManager.updateState({
-      error: null,
-      isConnecting: true,
-      canRetry: false,
+      connectionPhase: 'idle', transferActive: false,
     });
+    // cleanup 已使尝试失效并解除旧 socket/peer 事件；标志由调用方同步收尾。
+  }, [
+    currentRoom,
+    dataChannelManager,
+    fallbackGraceTimeoutRef,
+    iceDisconnectedTimeout,
+    isRelayFallbackInProgress,
+    p2pFailedNotifyRef,
+    p2pFailedReported,
+    p2pFailureHandled,
+    p2pFailureTimeout,
+    p2pSuccessReported,
+    pcRef,
+    peerConnectedTimeout,
+    peerConnectionCreations,
+    pendingFallbackReasonRef,
+    protocolVersionRef,
+    relayConnectTimeoutRef,
+    pendingRelayDecision,
+    relayTokenRef,
+    resetConnectionRoute,
+    revokeRoutePublication,
+    routeObserver,
+    sessionIceConfigs,
+    shutdownRelaySocket,
+    signalingAttempts,
+    signalingLifecycleRef,
+    signalingOpenWaiterRef,
+    stateManager,
+    trackManager,
+    wsFallbackSuccessReported,
+    wsRef,
+  ]);
 
-    const baseWsUrl = getWsUrl();
-    if (!baseWsUrl) {
-      console.error('[ConnectionCore] 无法获取 WS URL，中继连接失败');
-      isRelayFallbackInProgress.current = false;
-      stateManager.updateState({
-        error: '中继连接失败：无法获取服务器地址',
-        isConnecting: false,
-        canRetry: true,
-      });
-      return;
-    }
+  const { connectToRelay } = useRelayConnection({
+    runtime: runtimeRef.current,
+    stateManager,
+    dataChannelManager,
+    route: {
+      isRelayCandidateReady,
+      publishAuthorizedConnectionRoute,
+      resetConnectionRoute,
+    },
+    clearPendingRelayFallback,
+    setConnectionPhase,
+    shutdownRelaySocket,
+    reportConnectionAudit,
+  });
 
-    const relayUrl = `${baseWsUrl}/api/ws/relay?code=${room.code}&role=${room.role}`;
-    console.log('[ConnectionCore] 🌐 连接中继服务器:', relayUrl);
-
-    try {
-      const relayWs = new WebSocket(relayUrl);
-      relayWsRef.current = relayWs;
-
-      relayWs.binaryType = 'arraybuffer';
-
-      relayWs.onopen = () => {
-        console.log('[ConnectionCore] ✅ 中继 WebSocket 连接已建立');
-      };
-
-      // 统一的消息处理器：控制消息在这里处理，数据消息转发给 dataChannelManager
-      relayWs.onmessage = (event: MessageEvent) => {
-        // 文本消息：先检查是否是中继控制消息
-        if (typeof event.data === 'string') {
-          try {
-            const msg = JSON.parse(event.data);
-            
-            // 中继服务的控制消息
-            if (msg.type === 'relay-ready') {
-              console.log('[ConnectionCore] 📡 中继已就绪, 对方在线:', msg.peer_connected);
-              if (msg.peer_connected) {
-                console.log('[ConnectionCore] 🎉 双方已通过中继连接，切换传输通道');
-                dataChannelManager.switchToRelay(relayWs);
-                isRelayFallbackInProgress.current = false;
-                stateManager.updateState({
-                  isConnected: true,
-                  isConnecting: false,
-                  isPeerConnected: true,
-                  error: null,
-                  canRetry: false,
-                  transportMode: 'relay',
-                });
-              }
-              // peer_connected === false: 等待对方也连接到中继
-              return;
-            }
-            
-            if (msg.type === 'relay-peer-joined') {
-              console.log('[ConnectionCore] 🎉 对方已加入中继房间，切换传输通道');
-              dataChannelManager.switchToRelay(relayWs);
-              isRelayFallbackInProgress.current = false;
-              stateManager.updateState({
-                isConnected: true,
-                isConnecting: false,
-                isPeerConnected: true,
-                error: null,
-                canRetry: false,
-                transportMode: 'relay',
-              });
-              return;
-            }
-
-            if (msg.type === 'relay-peer-left') {
-              console.log('[ConnectionCore] 🔌 对方离开中继房间');
-              stateManager.updateState({
-                isPeerConnected: false,
-                isConnected: false,
-                error: '对方已离开房间',
-                canRetry: true,
-              });
-              return;
-            }
-
-            if (msg.type === 'error') {
-              console.error('[ConnectionCore] 中继服务错误:', msg.error);
-              isRelayFallbackInProgress.current = false;
-              stateManager.updateState({
-                error: `中继连接失败: ${msg.error}`,
-                isConnecting: false,
-                canRetry: true,
-              });
-              return;
-            }
-          } catch {
-            // 不是合法 JSON 或不是控制消息，当作数据消息处理
-          }
-        }
-
-        // 非控制消息 → 交给 dataChannelManager 分发给业务层
-        dataChannelManager.handleRelayMessage(event);
-      };
-
-      relayWs.onerror = (error) => {
-        console.error('[ConnectionCore] ❌ 中继 WebSocket 错误:', error);
-        isRelayFallbackInProgress.current = false;
-        relayRequestSent.current = false; // 重置以允许重试
-        stateManager.updateState({
-          error: 'WS 中继连接失败，请重试',
-          isConnecting: false,
-          canRetry: true,
-        });
-      };
-
-      relayWs.onclose = (event) => {
-        console.log('[ConnectionCore] 🔌 中继 WebSocket 关闭:', event.code, event.reason);
-        if (relayWsRef.current === relayWs) {
-          relayWsRef.current = null;
-        }
-        isRelayFallbackInProgress.current = false;
-        relayRequestSent.current = false; // 重置以允许后续重试
-        
-        // 如果不是用户主动断开，且当前是中继模式
-        if (!isUserDisconnecting.current && stateManager.getState().transportMode === 'relay') {
-          stateManager.updateState({
-            isConnected: false,
-            isPeerConnected: false,
-            error: '中继连接断开',
-            canRetry: true,
-          });
-        }
-      };
-
-    } catch (error) {
-      console.error('[ConnectionCore] 创建中继连接失败:', error);
-      isRelayFallbackInProgress.current = false;
-      relayRequestSent.current = false; // 重置以允许重试
-      stateManager.updateState({
-        error: '无法建立中继连接，请重试',
-        isConnecting: false,
-        canRetry: true,
-      });
-    }
-  }, [stateManager, dataChannelManager]);
-
-  // ===== 发起中继降级（通知对方 + 自己连接） =====
-  const initiateRelayFallback = useCallback(() => {
-    if (relayRequestSent.current || isRelayFallbackInProgress.current) {
-      console.log('[ConnectionCore] ⏭️ 中继降级已发起/进行中，跳过');
-      return;
-    }
-    
-    const room = currentRoom.current;
-    if (!room) {
-      console.warn('[ConnectionCore] 没有房间信息，无法降级');
-      return;
-    }
-
-    if (isUserDisconnecting.current) {
-      console.log('[ConnectionCore] 用户正在主动断开，跳过降级');
-      return;
-    }
-
-    console.log('[ConnectionCore] 🔄 P2P 连接失败，通过信令通知对方切换中继...');
-    relayRequestSent.current = true;
-
-    // 通过信令 WS 通知对方也连接到中继
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'relay-request',
-        payload: { reason: 'P2P连接失败' }
-      }));
-      console.log('[ConnectionCore] 📤 已通过信令通知对方切换中继');
-    }
-
-    // 自己也连接到中继
-    connectToRelay();
-  }, [connectToRelay]);
-
-  // 保持 ref 同步，避免闭包过时
-  initiateRelayFallbackRef.current = initiateRelayFallback;
+  useRelayFallbackInitiator({
+    runtime: runtimeRef.current,
+    stateManager,
+    canFallbackToRelay: dataChannelManager.canFallbackToRelay,
+    clearPendingRelayFallback,
+    connectToRelay,
+    reportConnectionAudit,
+  });
 
   // 创建 PeerConnection 和相关设置
-  const createPeerConnection = useCallback((ws: WebSocket, role: 'sender' | 'receiver', isReconnect: boolean = false) => {
+  const createPeerConnection = useCallback((
+    attempt: ActiveSignalingAttempt,
+    ws: WebSocket,
+    role: 'sender' | 'receiver',
+    isReconnect: boolean,
+    preferHost: boolean,
+    isPairCurrent: () => boolean,
+  ): Promise<RTCPeerConnection> => peerConnectionCreations.run(attempt, async () => {
+    if (!signalingAttempts.isCurrent(attempt, ws)) {
+      throw new Error('Cannot create a peer connection for a stale signaling attempt');
+    }
+    const sessionServers = await sessionIceConfigs.wait(attempt);
+    if (!isPairCurrent() || !signalingAttempts.isCurrent(attempt, ws) || !sessionIceConfigs.isCurrent(attempt)) {
+      throw new StaleSessionIceConfigError();
+    }
+    clearPendingRelayFallback();
     console.log('[ConnectionCore] 🔧 创建PeerConnection...', { role, isReconnect });
     
-    // 如果已经存在PeerConnection，先关闭它
+    cancelCandidates.current?.();
+    // 如果已经存在PeerConnection，先清理 DataChannel 再关闭 PC
+    // 必须先移除 DC 事件处理器，否则 pc.close() 会触发旧 DC 的 onerror/onclose
     if (pcRef.current) {
-      console.log('[ConnectionCore] 🔧 关闭已存在的PeerConnection');
-      pcRef.current.close();
+      console.log('[ConnectionCore] 🔧 清理并关闭已存在的PeerConnection');
+      routeObserver.stop();
+      dataChannelManager.setFallbackCallback(null);
+      dataChannelManager.cleanupChannel();
+      const previousPc = pcRef.current;
+      pcRef.current = null;
+      signalingAttempts.clearPeer(attempt, ws, previousPc);
+      previousPc.onicecandidate = null;
+      previousPc.oniceconnectionstatechange = null;
+      previousPc.onconnectionstatechange = null;
+      previousPc.ontrack = null;
+      previousPc.close();
+      trackManager.setPeerConnection(null);
     }
     
-    // 获取用户配置的ICE服务器
-    const iceServers = getIceServersConfig();
-    console.log('[ConnectionCore] 🧊 使用ICE服务器配置:', iceServers);
+    // 会话下发配置只在内存中存在；拉取失败时合并本地自定义配置与硬编码 STUN 兜底。
+    const iceServers = getIceServersConfig(sessionServers);
+    console.log('[ConnectionCore] 🧊 已加载当前会话ICE服务器数量:', iceServers.length);
     
     // 创建 PeerConnection
     const pc = new RTCPeerConnection({
       iceServers: iceServers,
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: preferHost ? 0 : 10,
     });
     pcRef.current = pc;
-
-    // 设置轨道接收处理（对于接收方）
-    pc.ontrack = (event) => {
-      console.log('[ConnectionCore] 🎥 PeerConnection收到轨道:', event.track.kind, event.track.id, '状态:', event.track.readyState);
-      console.log('[ConnectionCore] 关联的流数量:', event.streams.length);
-      
-      // 这里不处理轨道，让业务逻辑的onTrack处理器处理
-      // 业务逻辑会在useEffect中设置自己的处理器
-      // 这样可以确保重新连接时轨道能够被正确处理
-    };
+    if (!signalingAttempts.bindPeer(attempt, pc)) {
+      pcRef.current = null;
+      pc.close();
+      throw new Error('Signaling attempt changed while creating peer connection');
+    }
+    setConnectionPhase('negotiating');
 
     // PeerConnection 事件处理
-    pc.onicecandidate = (event) => {
-      if (event.candidate && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: 'ice-candidate',
-          payload: event.candidate
-        }));
-        console.log('[ConnectionCore] 📤 发送 ICE 候选:', event.candidate.candidate.substring(0, 50) + '...');
-      } else if (!event.candidate) {
-        console.log('[ConnectionCore] 🏁 ICE 收集完成');
-      }
+    const candidates = createCandidatePublisher(preferHost, candidate => {
+      if (!signalingAttempts.isCurrent(attempt, ws, pc) || pcRef.current !== pc
+        || ws.readyState !== WebSocket.OPEN || isRelayActive()) return;
+      ws.send(JSON.stringify({ type: 'ice-candidate', payload: candidate }));
+    });
+    cancelCandidates.current = candidates.cancel;
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate) candidates.publish(candidate);
     };
 
     pc.oniceconnectionstatechange = () => {
+      if (!signalingAttempts.isCurrent(attempt, ws, pc) || pcRef.current !== pc) return;
       console.log('[ConnectionCore] 🧊 ICE连接状态变化:', pc.iceConnectionState);
+
+      // 中转已接管，后续 ICE 事件不得覆盖中转状态。
+      if (isRelayActive()) {
+        console.log('[ConnectionCore] ⏭️ relay 已接管，忽略 P2P ICE 状态:', pc.iceConnectionState);
+        return;
+      }
+
+      if (['connected', 'completed', 'failed'].includes(pc.iceConnectionState)) candidates.release();
       switch (pc.iceConnectionState) {
         case 'checking':
           console.log('[ConnectionCore] 🔍 正在检查ICE连接...');
+          if (pc.connectionState !== 'connected') setConnectionPhase('ice-checking');
           break;
         case 'connected':
         case 'completed':
           console.log('[ConnectionCore] ✅ ICE连接成功');
+          clearPendingRelayFallback();
+          if (pc.connectionState !== 'connected') setConnectionPhase('ice-checking');
           // ICE 连接成功，清除所有降级定时器
           if (p2pFailureTimeout.current) {
             clearTimeout(p2pFailureTimeout.current);
@@ -394,23 +637,24 @@ export function useWebRTCConnectionCore(
           }
           break;
         case 'failed':
-          console.error('[ConnectionCore] ❌ ICE连接失败，启动中继降级');
-          initiateRelayFallbackRef.current();
+          console.error('[ConnectionCore] ❌ ICE连接失败，按通道选择策略处理');
+          requestRelayFallback('ice-failed', FAILED_FALLBACK_GRACE_MS);
           break;
         case 'disconnected':
           console.log('[ConnectionCore] 🔌 ICE连接断开，设置 8 秒超时保护');
           // ICE disconnected 可能是暂时的（网络抖动），也可能永不恢复
-          // 设置超时保护：8 秒后如果仍非 connected/completed 则降级
+          // 8 秒后仍未恢复则报错；只有首次建连失败才允许 WS 兜底。
           if (iceDisconnectedTimeout.current) {
             clearTimeout(iceDisconnectedTimeout.current);
           }
           iceDisconnectedTimeout.current = setTimeout(() => {
-            const iceState = pcRef.current?.iceConnectionState;
+            if (!signalingAttempts.isCurrent(attempt, ws, pc) || pcRef.current !== pc) return;
+            const iceState = pc.iceConnectionState;
             if (iceState && iceState !== 'connected' && iceState !== 'completed') {
-              console.log('[ConnectionCore] ⏰ ICE disconnected 超时（8秒），启动中继降级');
-              initiateRelayFallbackRef.current();
+              console.log('[ConnectionCore] ⏰ ICE disconnected 超时（8秒），检查恢复策略');
+              requestRelayFallback('ice-disconnected-timeout');
             }
-          }, 8000);
+          }, ICE_DISCONNECTED_GRACE_MS);
           break;
         case 'closed':
           console.log('[ConnectionCore] 🚫 ICE连接已关闭');
@@ -419,25 +663,38 @@ export function useWebRTCConnectionCore(
     };
 
     pc.onconnectionstatechange = () => {
+      if (!signalingAttempts.isCurrent(attempt, ws, pc) || pcRef.current !== pc) return;
       console.log('[ConnectionCore] 🔗 WebRTC连接状态变化:', pc.connectionState);
+
+      // 中转已接管，旧 PC 事件不再影响当前通道。
+      if (isRelayActive()) return;
+
       switch (pc.connectionState) {
         case 'connecting':
+          routeObserver.stop();
           console.log('[ConnectionCore] 🔄 WebRTC正在连接中...');
+          setConnectionPhase('ice-checking');
           stateManager.updateState({ isPeerConnected: false });
           
-          // 设置 P2P 连接超时：10 秒后如果还没连上就降级
+          // 10 秒后检查恢复策略，已建立过 P2P 的房间不会降级。
           if (p2pFailureTimeout.current) {
             clearTimeout(p2pFailureTimeout.current);
           }
           p2pFailureTimeout.current = setTimeout(() => {
-            if (pcRef.current && pcRef.current.connectionState !== 'connected') {
-              console.log('[ConnectionCore] ⏰ P2P 连接超时（10秒），启动中继降级');
-              initiateRelayFallbackRef.current();
+            if (
+              signalingAttempts.isCurrent(attempt, ws, pc)
+              && pcRef.current === pc
+              && pc.connectionState !== 'connected'
+            ) {
+              console.log('[ConnectionCore] ⏰ P2P 连接超时（10秒），检查恢复策略');
+              requestRelayFallback('p2p-connecting-timeout');
             }
-          }, 10000);
+          }, P2P_CONNECTING_TIMEOUT_MS);
           break;
         case 'connected':
           console.log('[ConnectionCore] 🎉 WebRTC P2P连接已完全建立，可以进行媒体传输');
+          clearPendingRelayFallback();
+          setConnectionPhase(dataChannelManager.getChannelState() === 'open' ? 'p2p-ready' : 'opening-data');
           // 清除所有降级定时器
           if (p2pFailureTimeout.current) {
             clearTimeout(p2pFailureTimeout.current);
@@ -447,53 +704,58 @@ export function useWebRTCConnectionCore(
             clearTimeout(iceDisconnectedTimeout.current);
             iceDisconnectedTimeout.current = null;
           }
-          if (peerConnectedTimeout.current) {
-            clearTimeout(peerConnectedTimeout.current);
-            peerConnectedTimeout.current = null;
-          }
-          // P2P 已建立，清除降级回调（降级仅在建连阶段生效）
-          dataChannelManager.setFallbackCallback(null);
           // 确保所有连接状态都正确更新
           stateManager.updateState({
-            isWebSocketConnected: true,
             isConnected: true,
-            isPeerConnected: true,
+            // PeerConnection may become connected just before DataChannel opens.
+            // Keep the data path unready until its own onopen event publishes it.
+            isPeerConnected: dataChannelManager.getChannelState() === 'open',
             error: null,
             canRetry: false,
             transportMode: 'p2p',
           });
+          if (!p2pSuccessReported.current) {
+            p2pSuccessReported.current = true;
+            reportConnectionAudit('p2p_success', 'webrtc');
+          }
           
           // 如果是重新连接，触发数据同步
           if (isReconnect) {
             console.log('[ConnectionCore] 🔄 检测到重新连接，触发数据同步');
+            const syncEpoch = dataChannelManager.transportEpoch;
             setTimeout(() => {
-              const dc = pcRef.current?.createDataChannel('sync-channel');
-              if (dc && dc.readyState === 'open') {
-                dc.send(JSON.stringify({
-                  type: 'sync-request',
-                  payload: { timestamp: Date.now() }
-                }));
+              if (!signalingAttempts.isCurrent(attempt, ws, pc) || pcRef.current !== pc) return;
+              const sent = dataChannelManager.sendMessage({
+                type: 'sync-request',
+                payload: { timestamp: Date.now() }
+              }, undefined, syncEpoch);
+              if (sent) {
                 console.log('[ConnectionCore] 📤 发送数据同步请求');
-                dc.close();
               }
             }, 500);
           }
           break;
         case 'failed':
+          routeObserver.stop();
+          resetConnectionRoute('disconnect');
           console.error('[ConnectionCore] ❌ WebRTC连接失败');
           if (!isUserDisconnecting.current) {
-            console.log('[ConnectionCore] 启动中继降级');
+            console.log('[ConnectionCore] 按房间通道选择策略处理连接失败');
             stateManager.updateState({ isPeerConnected: false });
-            initiateRelayFallbackRef.current();
+            requestRelayFallback('connection-failed', FAILED_FALLBACK_GRACE_MS);
           }
           break;
         case 'disconnected':
-          console.log('[ConnectionCore] 🔌 WebRTC连接已断开');
+          routeObserver.stop();
+          resetConnectionRoute('disconnect');
+          setConnectionPhase('recovering');
           if (!isUserDisconnecting.current) {
             stateManager.updateState({ isPeerConnected: false });
           }
           break;
         case 'closed':
+          routeObserver.stop();
+          resetConnectionRoute('disconnect');
           console.log('[ConnectionCore] 🚫 WebRTC连接已关闭');
           if (!isUserDisconnecting.current) {
             stateManager.updateState({ isPeerConnected: false });
@@ -505,41 +767,124 @@ export function useWebRTCConnectionCore(
     // 创建数据通道
     dataChannelManager.createDataChannel(pc, role, isReconnect);
 
-    // 注册降级回调，DataChannel 错误/关闭时自动触发中继降级
-    dataChannelManager.setFallbackCallback(() => {
-      console.log('[ConnectionCore] 📡 收到 DataChannel 降级回调，启动中继降级');
-      initiateRelayFallbackRef.current();
+    // DataChannel 错误/关闭时统一检查恢复策略，已建立的 P2P 不降级。
+    dataChannelManager.setFallbackCallback((reason) => {
+      console.log('[ConnectionCore] 📡 收到 DataChannel 失败通知，检查恢复策略:', reason);
+      requestRelayFallback(reason, FAILED_FALLBACK_GRACE_MS);
     });
 
     console.log('[ConnectionCore] ✅ PeerConnection创建完成，角色:', role, '是否重新连接:', isReconnect);
     return pc;
-  }, [stateManager, dataChannelManager]);
+  }), [
+    iceDisconnectedTimeout,
+    isUserDisconnecting,
+    p2pFailureTimeout,
+    p2pSuccessReported,
+    pcRef,
+    dataChannelManager,
+    stateManager,
+    isRelayActive,
+    peerConnectionCreations,
+    clearPendingRelayFallback,
+    reportConnectionAudit,
+    resetConnectionRoute,
+    requestRelayFallback,
+    routeObserver,
+    sessionIceConfigs,
+    setConnectionPhase,
+    signalingAttempts,
+    trackManager,
+  ]);
 
   // 连接到房间
-  const connect = useCallback(async (roomCode: string, role: 'sender' | 'receiver') => {
+  const connect = useCallback(async function openRoom(roomCode: string, role: 'sender' | 'receiver'): Promise<void> {
     console.log('[ConnectionCore] 🚀 开始连接到房间:', roomCode, role);
 
     // 如果正在连接中，避免重复连接
     const state = stateManager.getState();
     if (state.isConnecting) {
-      console.warn('[ConnectionCore] ⚠️ 正在连接中，跳过重复连接请求');
-      return;
+      const room = currentRoom.current;
+      const waiter = signalingOpenWaiterRef.current;
+      if (room?.code === roomCode && room.role === role && waiter) {
+        console.log('[ConnectionCore] ♻️ 复用当前房间的信令连接尝试');
+        await waiter.promise;
+        return;
+      }
+      throw new Error('另一个房间正在连接，请等待当前连接完成');
     }
 
     // 检查是否是重新连接（页面关闭后重新打开）
-    const isReconnect = currentRoom.current?.code === roomCode && currentRoom.current?.role === role;
+    const previousRoom = currentRoom.current;
+    const isReconnect = previousRoom?.code === roomCode && previousRoom?.role === role;
+    const isRoomReplacement = previousRoom !== null && !isReconnect;
     if (isReconnect) {
       console.log('[ConnectionCore] 🔄 检测到重新连接，清理旧连接');
     }
 
     // 清理之前的连接
-    cleanup();
+    cleanup(isRoomReplacement, isReconnect);
+    const resuming = senderSession.current;
+    const attempt = signalingAttempts.begin();
+    routePublicationAuthority.enable(attempt);
+    resetConnectionRoute(isRoomReplacement ? 'room-replacement' : 'new-attempt');
     currentRoom.current = { code: roomCode, role };
     stateManager.setCurrentRoom({ code: roomCode, role });
-    stateManager.updateState({ isConnecting: true, error: null });
+    setConnectionPhase('signaling');
+    stateManager.updateState(roomConnectionState('joining', resuming?.deadline ? '连接中断，正在自动重连…' : null));
     
     // 重置主动断开标志
     isUserDisconnecting.current = false;
+
+    if (!signalingAttempts.isCurrent(attempt) || isUserDisconnecting.current) {
+      console.log('[ConnectionCore] ⏭️ 连接尝试已被更新的生命周期取消');
+      return;
+    }
+
+    const finishRoom = (error: string) => {
+      pcRef.current?.getSenders().forEach(sender => sender.track?.stop());
+      cleanup(false);
+      stateManager.resetToInitial();
+      stateManager.updateState({ error, canRetry: false, closedRoomCode: roomCode });
+    };
+
+    const scheduleResume = () => {
+      const session = senderSession.current;
+      if (!session || role !== 'sender' || isUserDisconnecting.current) return false;
+      session.deadline ||= Date.now() + SENDER_RECONNECT_WINDOW_MS;
+      const remaining = session.deadline - Date.now();
+      if (remaining <= 0) {
+        finishRoom('房间超时已清理');
+        return true;
+      }
+      cleanup(false, true);
+      currentRoom.current = { code: roomCode, role };
+      stateManager.updateState({ ...roomConnectionState('recovering', '连接中断，正在自动重连…'), connectionPhase: 'recovering' });
+      const timer = setTimeout(() => {
+        if (senderSession.current !== session || session.timer !== timer) return;
+        session.timer = null;
+        if (Date.now() >= session.deadline) {
+          finishRoom('房间超时已清理');
+          return;
+        }
+        void openRoom(roomCode, role).catch(() => {
+          if (senderSession.current === session && !session.timer && !wsRef.current) scheduleResume();
+        });
+      }, Math.min(session.delay, remaining));
+      session.timer = timer;
+      session.delay = Math.min(session.delay * 2, 8_000);
+      return true;
+    };
+
+
+    let openWaiter: SignalingOpenWaiter | null = null;
+    const failSession = (error: string) => {
+      // Reject first. cleanup also cancels the waiter, but a refused registration
+      // must reach the caller as an error, never a successful join.
+      openWaiter?.fail(new Error(error));
+      cleanup(false, true);
+      currentRoom.current = { code: roomCode, role };
+      stateManager.updateState(roomConnectionState('offline', error));
+    };
 
     try {
       // 连接 WebSocket - 使用动态URL
@@ -549,295 +894,412 @@ export function useWebRTCConnectionCore(
       }
       
       // 构建完整的WebSocket URL
-      const wsUrl = `${baseWsUrl}/api/ws/webrtc?code=${roomCode}&role=${role}&channel=shared`;
+      const signalingQuery = new URLSearchParams({
+        code: roomCode,
+        role,
+        channel: 'shared',
+        protocol: String(WEBRTC_PROTOCOL_VERSION),
+      });
+      if (resuming) signalingQuery.set('resume', '1');
+      const wsUrl = `${baseWsUrl}/api/ws/webrtc?${signalingQuery.toString()}`;
       console.log('[ConnectionCore] 🌐 连接WebSocket:', wsUrl);
       const ws = new WebSocket(wsUrl);
+
+      if (!signalingAttempts.bindSocket(attempt, ws)) {
+        ws.close();
+        return;
+      }
       wsRef.current = ws;
+      openWaiter = new SignalingOpenWaiter(resuming?.deadline
+        ? Math.min(SIGNALING_CONNECT_TIMEOUT_MS, resuming.deadline - Date.now())
+        : SIGNALING_CONNECT_TIMEOUT_MS);
+      signalingOpenWaiterRef.current = openWaiter;
 
-      // 保存重新连接状态，供后续使用
-      const reconnectState = { isReconnect, role };
+      const isCurrentAttempt = (peer?: RTCPeerConnection) => (
+        signalingAttempts.isCurrent(attempt, ws, peer)
+        && isCurrentSocketEvent(wsRef.current, ws)
+        && (peer === undefined || pcRef.current === peer)
+      );
 
-      // WebSocket 事件处理
+      // Socket open only establishes transport. The server can still reject
+      // an expired room, an occupied role or an invalid session.
+      let registered = false;
+      let preferHost = false;
+      let pair = 0;
+      const ensurePeer = async () => {
+        const generation = pair;
+        if (pcRef.current) return isCurrentAttempt(pcRef.current) ? pcRef.current : null;
+        const pc = await createPeerConnection(
+          attempt, ws, role, isReconnect, preferHost, () => pair === generation,
+        );
+        if (pair !== generation || !isCurrentAttempt(pc)) return null;
+        trackManager.setPeerConnection(pc);
+        trackManager.setWebSocket(ws);
+        return pc;
+      };
       ws.onopen = () => {
-        console.log('[ConnectionCore] ✅ WebSocket 连接已建立，房间准备就绪');
-        stateManager.updateState({
-          isWebSocketConnected: true,
-          isConnecting: false,  // WebSocket连接成功即表示初始连接完成
-          isConnected: true     // 可以开始后续操作
-        });
-        
-        // 如果是重新连接且是发送方，检查是否有接收方在等待
-        if (reconnectState.isReconnect && reconnectState.role === 'sender') {
-          console.log('[ConnectionCore] 🔄 发送方重新连接，检查是否有接收方在等待');
-          // 这里不需要立即创建PeerConnection，等待接收方加入的通知
-        }
+        if (!isCurrentAttempt()) return;
+        if (resuming) ws.send(JSON.stringify({ type: 'sender-resume', token: resuming.token }));
       };
 
       ws.onmessage = async (event) => {
+        if (!signalingAttempts.isCurrent(attempt, ws) || !isCurrentSocketEvent(wsRef.current, ws)) return;
+        const generation = pair;
         try {
-          const message = JSON.parse(event.data);
+          const message = parseBoundedControlMessage<SignalingMessage>(event.data);
+          if (
+            isReservedServerControlType(message.type, 'signaling')
+            && !isTrustedServerControlMessage(message, 'signaling')
+          ) {
+            console.warn('[ConnectionCore] 忽略缺少服务端来源标记的信令控制消息');
+            return;
+          }
           console.log('[ConnectionCore] 📨 收到信令消息:', message.type);
 
+          if (!registered && message.type !== 'session-ready' && message.type !== 'error'
+            && message.type !== 'protocol-version-mismatch') return;
           switch (message.type) {
-            case 'peer-joined':
-              // 对方加入房间的通知
-              console.log('[ConnectionCore] 👥 对方已加入房间，角色:', message.payload?.role);
-              if (role === 'sender' && message.payload?.role === 'receiver') {
-                console.log('[ConnectionCore] 🚀 接收方已连接，发送方开始建立P2P连接');
-                // 标记对方已加入，但 isPeerConnected 在 P2P/Relay 真正连通后才设为 true
-                stateManager.updateState({
-                  isWebSocketConnected: true,
-                  isConnected: true,
-                });
-                
-                // 如果是重新连接，先清理旧的PeerConnection
-                if (reconnectState.isReconnect && pcRef.current) {
-                  console.log('[ConnectionCore] 🔄 重新连接：清理旧的PeerConnection');
-                  pcRef.current.close();
-                  pcRef.current = null;
-                }
-                
-                // 对方加入后，创建PeerConnection
-                const pc = createPeerConnection(ws, role, reconnectState.isReconnect);
-                
-                // 设置轨道管理器的引用
-                trackManager.setPeerConnection(pc);
-                trackManager.setWebSocket(ws);
-                
-                // 发送方创建offer建立基础P2P连接
-                try {
-                  console.log('[ConnectionCore] 📡 创建基础P2P连接offer');
-                  await trackManager.createOffer(pc, ws);
-                } catch (error) {
-                  console.error('[ConnectionCore] 创建基础P2P连接失败:', error);
-                }
-              } else if (role === 'receiver' && message.payload?.role === 'sender') {
-                console.log('[ConnectionCore] 🚀 发送方已连接，接收方准备接收P2P连接');
-                // 标记对方已加入，但 isPeerConnected 在 P2P/Relay 真正连通后才设为 true
-                stateManager.updateState({
-                  isWebSocketConnected: true,
-                  isConnected: true,
-                });
-                
-                // 如果是重新连接，先清理旧的PeerConnection
-                if (reconnectState.isReconnect && pcRef.current) {
-                  console.log('[ConnectionCore] 🔄 重新连接：清理旧的PeerConnection');
-                  pcRef.current.close();
-                  pcRef.current = null;
-                }
-                
-                // 对方加入后，立即创建PeerConnection，准备接收offer
-                const pc = createPeerConnection(ws, role, reconnectState.isReconnect);
-                
-                // 设置轨道管理器的引用
-                trackManager.setPeerConnection(pc);
-                trackManager.setWebSocket(ws);
-                
-                // 等待一小段时间确保PeerConnection完全初始化
-                setTimeout(() => {
-                  console.log('[ConnectionCore] ✅ 接收方PeerConnection已准备就绪');
-                }, 100);
+            case 'session-ready': {
+              if (registered) return;
+              const payload = message.payload as Partial<WebRTCSessionReadyPayload> | undefined;
+              const room = currentRoom.current;
+              if (
+                payload?.protocolVersion !== WEBRTC_PROTOCOL_VERSION ||
+                typeof payload.relayToken !== 'string' ||
+                payload.relayToken.length === 0 ||
+                !room ||
+                room.code !== roomCode ||
+                room.role !== role
+              ) {
+                failSession('会话凭据无效，请刷新页面后重试');
+                return;
+              }
+              if (role === 'sender' && typeof payload.resumeToken === 'string' && payload.resumeToken) {
+                senderSession.current = { token: payload.resumeToken, deadline: 0, delay: 1000, timer: null };
+              } else if (resuming) {
+                finishRoom('发送方会话已失效，请重新创建房间');
+                return;
+              }
+              protocolVersionRef.current = payload.protocolVersion;
+              relayTokenRef.current = payload.relayToken;
+              publishAuthorizedConnectionRoute(attempt, {
+                type: 'network-hint',
+                source: 'session',
+                admitted: isCurrentAttempt(),
+                value: payload.networkHint,
+                relayReady: isRelayCandidateReady(),
+              });
+              sessionIceConfigs.start(attempt, {
+                code: room.code,
+                role: room.role,
+                protocolVersion: 2,
+                relayToken: payload.relayToken,
+              });
+              registered = true;
+              setConnectionPhase('waiting-peer');
+              stateManager.updateState(roomConnectionState('registered'));
+              openWaiter?.open();
+              if (signalingOpenWaiterRef.current === openWaiter) signalingOpenWaiterRef.current = null;
+              break;
+            }
+
+            case 'network-hint':
+              preferHost = !isReconnect && message.preferHost === true;
+              publishAuthorizedConnectionRoute(attempt, {
+                type: 'network-hint',
+                source: 'peer',
+                admitted: isCurrentAttempt(),
+                value: message.payload,
+                relayReady: isRelayCandidateReady(),
+              });
+              break;
+
+            case 'peer-joined': {
+              if (message.payload?.role !== (role === 'sender' ? 'receiver' : 'sender') || pcRef.current) return;
+              preferHost = !isReconnect && message.preferHost === true;
+              isUserDisconnecting.current = false;
+              clearPendingRelayFallback();
+              isRelayFallbackInProgress.current = false;
+              pendingRelayDecision.current = null;
+              p2pFailureHandled.current = false;
+              if (p2pFailureTimeout.current) clearTimeout(p2pFailureTimeout.current);
+              if (iceDisconnectedTimeout.current) clearTimeout(iceDisconnectedTimeout.current);
+              p2pFailureTimeout.current = iceDisconnectedTimeout.current = null;
+              stateManager.updateState({
+                ...roomConnectionState('registered'), connectionPhase: 'negotiating', transportMode: 'p2p',
+              });
+
+              const pc = await ensurePeer();
+              if (!pc) return;
+              if (role === 'sender') {
+                await trackManager.createOffer(pc, ws, preferHost);
+                if (!isCurrentAttempt(pc)) return;
               }
 
-              // 全局保底超时：peer-joined 后 15 秒内如果 isPeerConnected 仍为 false，自动降级
+              // 保底超时：15 秒未就绪则检查恢复策略，仅首次建连失败允许 WS。
               if (peerConnectedTimeout.current) {
                 clearTimeout(peerConnectedTimeout.current);
               }
               peerConnectedTimeout.current = setTimeout(() => {
+                if (!isCurrentAttempt(pc)) return;
                 const currentState = stateManager.getState();
                 if (!currentState.isPeerConnected && !isUserDisconnecting.current) {
-                  console.log('[ConnectionCore] ⏰ peer-joined 后 15 秒仍未建立对等连接，启动中继降级');
-                  initiateRelayFallbackRef.current();
+                  console.log('[ConnectionCore] ⏰ peer-joined 后 15 秒仍未连接，检查恢复策略');
+                  requestRelayFallback('peer-connected-timeout');
                 }
-              }, 15000);
+              }, PEER_CONNECTED_GUARD_MS);
               break;
+            }
 
             case 'offer':
-              console.log('[ConnectionCore] 📬 处理offer...');
-              // 如果PeerConnection不存在，先创建它
-              let pcOffer = pcRef.current;
-              if (!pcOffer) {
-                console.log('[ConnectionCore] 🔧 PeerConnection不存在，先创建它');
-                pcOffer = createPeerConnection(ws, role, reconnectState.isReconnect);
-                
-                // 设置轨道管理器的引用
-                trackManager.setPeerConnection(pcOffer);
-                trackManager.setWebSocket(ws);
-                
-                // 等待一小段时间确保PeerConnection完全初始化
-                await new Promise(resolve => setTimeout(resolve, 100));
-              }
-              
-              if (pcOffer && pcOffer.signalingState === 'stable') {
-                await pcOffer.setRemoteDescription(new RTCSessionDescription(message.payload));
-                console.log('[ConnectionCore] ✅ 设置远程描述完成');
-                
-                const answer = await pcOffer.createAnswer();
-                await pcOffer.setLocalDescription(answer);
-                console.log('[ConnectionCore] ✅ 创建并设置answer完成');
-                
-                ws.send(JSON.stringify({ type: 'answer', payload: answer }));
-                console.log('[ConnectionCore] 📤 发送 answer');
+            case 'answer': {
+              if (message.payload?.type !== message.type) return;
+              if (message.type === 'answer' && !pcRef.current) return;
+              const pc = await ensurePeer();
+              if (!pc) return;
+              await applyRemoteDescription(
+                pc, message.payload,
+                () => isCurrentAttempt(pc) && !isRelayActive(),
+                () => flushPendingRemoteCandidates(attempt, ws, pc),
+                answer => {
+                  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'answer', payload: answer }));
+                },
+              );
+              break;
+            }
+
+            case 'ice-candidate': {
+              if (!message.payload || isRelayActive()) return;
+              const pc = await ensurePeer();
+              if (!pc) return;
+              if (!pc.remoteDescription) {
+                queueRemoteIceCandidate(attempt, ws, pc, message.payload);
               } else {
-                console.warn('[ConnectionCore] ⚠️ PeerConnection状态不是stable或不存在:', pcOffer?.signalingState);
-              }
-              break;
-
-            case 'answer':
-              console.log('[ConnectionCore] 📬 处理answer...');
-              let pcAnswer = pcRef.current;
-              try {
-                // 如果PeerConnection不存在，先创建它
-                if (!pcAnswer) {
-                  console.log('[ConnectionCore] 🔧 PeerConnection不存在，先创建它');
-                  pcAnswer = createPeerConnection(ws, role, reconnectState.isReconnect);
-                  
-                  // 设置轨道管理器的引用
-                  trackManager.setPeerConnection(pcAnswer);
-                  trackManager.setWebSocket(ws);
-                  
-                  // 等待一小段时间确保PeerConnection完全初始化
-                  await new Promise(resolve => setTimeout(resolve, 100));
-                }
-                
-                if (pcAnswer) {
-                  const signalingState = pcAnswer.signalingState;
-                  // 如果状态是stable，可能是因为之前的offer已经完成，需要重新创建offer
-                  if (signalingState === 'stable') {
-                    console.log('[ConnectionCore] 🔄 PeerConnection状态为stable，重新创建offer');
-                    try {
-                      await trackManager.createOffer(pcAnswer, ws);
-                      // 等待一段时间让ICE候选收集完成
-                      await new Promise(resolve => setTimeout(resolve, 500));
-                      
-                      // 现在状态应该是have-local-offer，可以处理answer
-                      if (pcAnswer.signalingState === 'have-local-offer') {
-                        await pcAnswer.setRemoteDescription(new RTCSessionDescription(message.payload));
-                        console.log('[ConnectionCore] ✅ answer 处理完成');
-                      } else {
-                        console.warn('[ConnectionCore] ⚠️ 重新创建offer后状态仍然不是have-local-offer:', pcAnswer.signalingState);
-                      }
-                    } catch (error) {
-                      console.error('[ConnectionCore] ❌ 重新创建offer失败:', error);
-                    }
-                  } else if (signalingState === 'have-local-offer') {
-                    await pcAnswer.setRemoteDescription(new RTCSessionDescription(message.payload));
-                    console.log('[ConnectionCore] ✅ answer 处理完成');
-                  } else {
-                    console.warn('[ConnectionCore] ⚠️ PeerConnection状态异常:', signalingState);
-                  }
-                }
-              } catch (error) {
-                console.error('[ConnectionCore] ❌ 处理answer失败:', error);
-                if (error instanceof Error && error.message.includes('Failed to set local answer sdp')) {
-                  console.warn('[ConnectionCore] ⚠️ Answer处理失败，可能是连接状态变化导致的');
-                  // 清理连接状态，让客户端重新连接
-                  stateManager.updateState({ error: 'WebRTC连接状态异常，请重新连接', isPeerConnected: false });
-                }
-              }
-              break;
-
-            case 'ice-candidate':
-              let pcIce = pcRef.current;
-              if (!pcIce) {
-                console.log('[ConnectionCore] 🔧 PeerConnection不存在，先创建它');
-                pcIce = createPeerConnection(ws, role, reconnectState.isReconnect);
-                
-                // 等待一小段时间确保PeerConnection完全初始化
-                await new Promise(resolve => setTimeout(resolve, 100));
-              }
-              
-              if (pcIce && message.payload) {
                 try {
-                  // 即使远程描述未设置，也可以先缓存ICE候选
-                  if (pcIce.remoteDescription) {
-                    await pcIce.addIceCandidate(new RTCIceCandidate(message.payload));
-                    console.log('[ConnectionCore] ✅ 添加 ICE 候选成功');
-                  } else {
-                    console.log('[ConnectionCore] 📝 远程描述未设置，缓存ICE候选');
-                    // 可以在这里实现ICE候选缓存机制，等远程描述设置后再添加
-                  }
-                } catch (err) {
-                  console.warn('[ConnectionCore] ⚠️ 添加 ICE 候选失败:', err);
+                  await pc.addIceCandidate(new RTCIceCandidate(message.payload));
+                } catch {
+                  if (isCurrentAttempt(pc)) console.warn('[ConnectionCore] 无法添加远端 ICE 候选');
                 }
-              } else {
-                console.warn('[ConnectionCore] ⚠️ ICE候选无效或PeerConnection不存在');
               }
               break;
+            }
 
             case 'error':
-              console.error('[ConnectionCore] ❌ 信令服务器错误:', message.error);
-              stateManager.updateState({ error: message.error, isConnecting: false, canRetry: true });
+            case 'protocol-version-mismatch': {
+              const code = message.type === 'error' ? message.code : message.type;
+              signalingLifecycleRef.current = transitionSignalingLifecycle(
+                signalingLifecycleRef.current,
+                { type: 'server-error', code, message: message.error },
+              );
+              const error = signalingLifecycleRef.current.error || '房间连接失败';
+              if (!registered && resuming) {
+                // A half-open old socket may own the role until heartbeat timeout.
+                if (code === 'role-occupied') scheduleResume();
+                else finishRoom(error);
+              } else if (!registered || signalingLifecycleRef.current.protocolMismatch) {
+                failSession(error);
+              } else {
+                stateManager.updateState({ error, isConnecting: false, canRetry: true });
+              }
+              return;
+            }
+
+            case 'p2p-fallback-notify':
+              // Legacy peers may announce their dialog. Only relay-request asks us to join.
               break;
 
             case 'relay-request':
-              // 对方的 P2P 失败，请求双方都切换到中继模式
-              console.log('[ConnectionCore] 📨 收到对方的中继降级请求');
-              connectToRelay();
+              if (!dataChannelManager.canFallbackToRelay()) break;
+              if (!pcRef.current && stateManager.getState().connectionPhase === 'negotiating') {
+                if (!await ensurePeer()) break;
+              }
+              initiateRelayFallbackRef.current('peer');
+              break;
+
+            case 'p2p-failed':
+              if (!dataChannelManager.canFallbackToRelay() || isUserDisconnecting.current
+                || p2pFailureHandled.current) break;
+              p2pFailureHandled.current = true;
+              pendingRelayDecision.current = null;
+              clearPendingRelayFallback();
+              shutdownRelaySocket(undefined, 'cancel');
+              isRelayFallbackInProgress.current = false;
+              if (message.payload?.reason === 'relay_timeout') {
+                p2pFailedNotifyRef.current?.('dismiss');
+                stateManager.updateState({
+                  connectionPhase: 'waiting-peer', isConnecting: false, isConnected: false,
+                  isPeerConnected: false, error: '对方连接中转超时，请重试', canRetry: true,
+                });
+              } else {
+                p2pFailedNotifyRef.current?.('p2p-failed');
+              }
               break;
 
             case 'disconnection':
-              console.log('[ConnectionCore] 🔌 对方主动断开连接');
+              pair++;
+              peerConnectionCreations.clear(attempt);
+              preferHost = false;
+              cancelCandidates.current?.();
+              console.log('[ConnectionCore] 🔌 对方断开连接');
+              routeObserver.stop();
               // 标记为主动断开，避免后续WS关闭和PC状态变化显示异常错误
               isUserDisconnecting.current = true;
-              // 对方断开连接的处理
-              stateManager.updateState({
-                isPeerConnected: false,
-                isConnected: false,
-                error: '对方已退出共享',
-                canRetry: false
-              });
+
+              // 清除所有降级定时器
+              if (p2pFailureTimeout.current) { clearTimeout(p2pFailureTimeout.current); p2pFailureTimeout.current = null; }
+              if (iceDisconnectedTimeout.current) { clearTimeout(iceDisconnectedTimeout.current); iceDisconnectedTimeout.current = null; }
+              if (peerConnectedTimeout.current) { clearTimeout(peerConnectedTimeout.current); peerConnectedTimeout.current = null; }
+              clearPendingRelayFallback();
+
+              // 清除降级回调，防止 PC/DC close 事件误触发降级
+              dataChannelManager.setFallbackCallback(null);
+
+              // 先清理 DataChannel（移除事件处理器），防止 PC.close() 触发旧 DC 的 onerror/onclose
+              dataChannelManager.cleanupChannel();
+
               // 清理P2P连接
               if (pcRef.current) {
-                pcRef.current.close();
+                const disconnectedPeer = pcRef.current;
                 pcRef.current = null;
+                signalingAttempts.clearPeer(attempt, ws, disconnectedPeer);
+                disconnectedPeer.onicecandidate = null;
+                disconnectedPeer.oniceconnectionstatechange = null;
+                disconnectedPeer.onconnectionstatechange = null;
+                disconnectedPeer.ontrack = null;
+                disconnectedPeer.close();
               }
-              // 延迟重置标志
-              setTimeout(() => {
-                isUserDisconnecting.current = false;
-              }, 2000);
+              trackManager.setPeerConnection(null);
+
+              // 关闭中继连接（如果存在）并重置 DataChannelManager 中继状态
+              shutdownRelaySocket();
+              resetConnectionRoute('disconnect');
+
+              // 重置所有中继/降级相关标志，确保对方重新加入时可以重新建连
+              isRelayFallbackInProgress.current = false;
+              pendingRelayDecision.current = null;
+              p2pFailedNotifyRef.current?.('dismiss');
+              p2pFailureHandled.current = false;
+
+              // 对方断开连接的处理（WebSocket 保持连接，等待对方重新加入）
+              stateManager.updateState({
+                ...roomConnectionState('registered'),
+                error: message.payload?.reconnecting
+                  ? `${role === 'receiver' ? '发送方' : '接收方'}已断线，等待重连（最多 30 分钟）`
+                  : '对方已退出共享',
+                canRetry: false,
+                transportMode: 'p2p',        // 重置传输模式
+              });
+              setConnectionPhase('waiting-peer');
+              isUserDisconnecting.current = false;
               break;
 
             default:
               console.warn('[ConnectionCore] ⚠️ 未知消息类型:', message.type);
           }
         } catch (error) {
+          if (!isCurrentAttempt() || generation !== pair) return;
           console.error('[ConnectionCore] ❌ 处理信令消息失败:', error);
           stateManager.updateState({ error: '信令处理失败: ' + error, isConnecting: false, canRetry: true });
         }
       };
 
-      ws.onerror = (error) => {
-        console.error('[ConnectionCore] ❌ WebSocket 错误:', error);
-        stateManager.updateState({ error: 'WebSocket连接失败', isConnecting: false, canRetry: true });
+      ws.onerror = () => {
+        if (!isCurrentAttempt()) return;
+        // Browsers follow errors with close. Do not tear down an open data
+        // channel or start a second retry from this event.
+        if (!registered && !resuming) failSession('WebSocket连接失败');
       };
 
       ws.onclose = (event) => {
-        console.log('[ConnectionCore] 🔌 WebSocket 连接已关闭, 代码:', event.code, '原因:', event.reason);
-        stateManager.updateState({ isWebSocketConnected: false });
-        
-        // 检查是否是主动断开（自己或对方断开触发）
-        if (isUserDisconnecting.current) {
-          console.log('[ConnectionCore] ✅ 主动断开流程，正常关闭');
-          isUserDisconnecting.current = false;
+        if (!isCurrentAttempt()) return;
+        if (event.code === 4003 || event.code === 4004 || event.code === 4005) {
+          const error = event.code === 4003 ? '管理员已关闭房间'
+            : event.code === 4005 ? '发送方已关闭房间' : '房间超时已清理';
+          openWaiter?.fail(new Error(error));
+          finishRoom(error);
           return;
         }
-        
-        // 只有在非正常关闭且不是主动断开时才显示错误
-        if (event.code !== 1000 && event.code !== 1001) {
-          stateManager.updateState({ error: `WebSocket异常关闭 (${event.code}): ${event.reason || '连接意外断开'}`, isConnecting: false, canRetry: true });
+        if (scheduleResume()) return;
+        if (registered && stateManager.getState().isPeerConnected
+          && dataChannelManager.getChannelState() === 'open') {
+          // A usable data path owns the ongoing transfer until it too closes.
+          // Retire signaling callbacks, but keep the channel and its epoch.
+          sessionIceConfigs.clear(attempt);
+          revokeRoutePublication(attempt);
+          signalingAttempts.invalidate(attempt);
+          wsRef.current = null;
+          trackManager.setWebSocket(null);
+          clearPendingRelayFallback();
+          routeObserver.stop();
+          if (stateManager.getState().transportMode === 'p2p') {
+            // No signaling session remains to negotiate a fallback. Release
+            // the peer only when this exact data path stops working.
+            const peer = pcRef.current;
+            dataChannelManager.setFallbackCallback(() => {
+              if (wsRef.current || pcRef.current !== peer || dataChannelManager.getChannelState() === 'open') return;
+              failSession('连接已断开，请重新加入房间');
+            });
+          }
+          stateManager.updateState(roomConnectionState('data-only'));
+          return;
         }
+        const closed = transitionSignalingLifecycle(signalingLifecycleRef.current, {
+          type: 'socket-close', code: event.code, reason: event.reason,
+        });
+        failSession(closed.error || '房间连接已断开，请重新加入');
       };
 
+      await openWaiter.promise;
+
     } catch (error) {
-      console.error('[ConnectionCore] 连接失败:', error);
-      stateManager.updateState({
-        error: error instanceof Error ? error.message : '连接失败',
-        isConnecting: false,
-        canRetry: true
-      });
+      if (signalingOpenWaiterRef.current === openWaiter) {
+        signalingOpenWaiterRef.current = null;
+      }
+      if (error instanceof SignalingAttemptCancelledError) return;
+      if (!signalingAttempts.isCurrent(attempt)) throw error;
+      if (resuming && scheduleResume()) return;
+      failSession(error instanceof Error ? error.message : '连接失败');
+      throw error;
     }
-  }, [stateManager, cleanup, createPeerConnection, connectToRelay]);
+  }, [
+    currentRoom,
+    dataChannelManager,
+    stateManager,
+    cleanup,
+    createPeerConnection,
+    clearPendingRelayFallback,
+    flushPendingRemoteCandidates,
+    isRelayCandidateReady,
+    isRelayActive,
+    iceDisconnectedTimeout,
+    initiateRelayFallbackRef,
+    isRelayFallbackInProgress,
+    isUserDisconnecting,
+    p2pFailedNotifyRef,
+    p2pFailureHandled,
+    p2pFailureTimeout,
+    pcRef,
+    peerConnectedTimeout,
+    peerConnectionCreations,
+    protocolVersionRef,
+    publishAuthorizedConnectionRoute,
+    queueRemoteIceCandidate,
+    requestRelayFallback,
+    pendingRelayDecision,
+    relayTokenRef,
+    resetConnectionRoute,
+    revokeRoutePublication,
+    routeObserver,
+    routePublicationAuthority,
+    sessionIceConfigs,
+    setConnectionPhase,
+    shutdownRelaySocket,
+    signalingAttempts,
+    signalingLifecycleRef,
+    signalingOpenWaiterRef,
+    trackManager,
+    wsRef,
+  ]);
 
   // 断开连接
   const disconnect = useCallback((shouldNotifyDisconnect: boolean = false) => {
@@ -848,17 +1310,16 @@ export function useWebRTCConnectionCore(
 
     // 清理连接并发送断开通知（cleanup 内部已会清除 fallback 回调）
     cleanup(shouldNotifyDisconnect);
+    resetConnectionRoute('disconnect');
     
     // 主动断开时，将状态完全重置为初始状态（没有任何错误或消息）
     stateManager.resetToInitial();
     
-    // 延迟重置标志，确保异步的 onclose 回调能读到它
-    setTimeout(() => {
-      isUserDisconnecting.current = false;
-    }, 1000);
+    // cleanup 已同步解除旧连接事件处理器并使连接尝试失效。
+    isUserDisconnecting.current = false;
     
     console.log('[ConnectionCore] ✅ 连接已断开并清理完成');
-  }, [cleanup, stateManager]);
+  }, [cleanup, isUserDisconnecting, resetConnectionRoute, stateManager]);
 
   // 重试连接
   const retry = useCallback(async () => {
@@ -871,34 +1332,60 @@ export function useWebRTCConnectionCore(
     
     console.log('[ConnectionCore] 🔄 重试连接到房间:', room.code, room.role);
     
-    // 清理当前连接
-    cleanup();
-    
-    // 重新连接
+    // connect owns cleanup; retain the room's P2P lock across retries.
     await connect(room.code, room.role);
-  }, [cleanup, connect, stateManager]);
+  }, [connect, currentRoom, stateManager]);
 
   // 获取 PeerConnection 实例
   const getPeerConnection = useCallback(() => {
     return pcRef.current;
-  }, []);
+  }, [pcRef]);
 
   // 获取 WebSocket 实例
   const getWebSocket = useCallback(() => {
     return wsRef.current;
-  }, []);
+  }, [wsRef]);
 
   // 获取当前房间信息
   const getCurrentRoom = useCallback(() => {
     return currentRoom.current;
-  }, []);
+  }, [currentRoom]);
 
-  return {
+  // 设置中继降级拦截器
+  const setRelayFallbackInterceptor = useCallback((interceptor: RelayFallbackInterceptor | null) => {
+    relayFallbackInterceptorRef.current = interceptor;
+  }, [relayFallbackInterceptorRef]);
+
+  // 设置 P2P 失败通知回调
+  const setP2PFailedNotify = useCallback((callback: RelayPeerListener | null) => {
+    p2pFailedNotifyRef.current = callback;
+  }, [p2pFailedNotifyRef]);
+
+  return useMemo(() => ({
+    get protocolVersion() {
+      return protocolVersionRef.current;
+    },
+    get transportEpoch() {
+      return dataChannelManager.transportEpoch;
+    },
     connect,
     disconnect,
     retry,
     getPeerConnection,
     getWebSocket,
     getCurrentRoom,
-  };
+    setRelayFallbackInterceptor,
+    setP2PFailedNotify,
+  }), [
+    connect,
+    dataChannelManager,
+    disconnect,
+    getCurrentRoom,
+    getPeerConnection,
+    getWebSocket,
+    protocolVersionRef,
+    retry,
+    setP2PFailedNotify,
+    setRelayFallbackInterceptor,
+  ]);
 }

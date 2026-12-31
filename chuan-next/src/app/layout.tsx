@@ -1,21 +1,11 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import SiteAppearance from "@/components/SiteAppearance";
 import { ToastProvider } from "@/components/ui/toast-simple";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
-
 export const metadata: Metadata = {
-  title: "文件快传",
-  description: "安全、快速、简单的文件传输服务",
+  title: "文件快传 | WebRTC 端到端传输工具",
+  description: "基于 WebRTC 的传输工具，支持文件、文本消息、桌面共享与首次建连时的 WS 中继兜底。",
 };
 
 export default function RootLayout({
@@ -25,14 +15,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-CN">
-      <head>
-        <script defer src="https://track.icats.club/script.js" data-website-id="0223f119-aaaa-4bd4-b8f7-33aeeb2bb927"></script>
-      </head>
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-      >
+      <body className="antialiased font-sans">
         <ToastProvider>
-          {children}
+          <SiteAppearance>{children}</SiteAppearance>
         </ToastProvider>
       </body>
     </html>

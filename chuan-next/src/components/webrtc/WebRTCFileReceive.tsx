@@ -3,14 +3,14 @@
 import React, { useState, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Download, FileText, Image, Video, Music, Archive } from 'lucide-react';
+import { Download, FileText, Image as ImageIcon, Video, Music, Archive } from 'lucide-react';
 import { useToast } from '@/components/ui/toast-simple';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import { checkRoomStatus } from '@/lib/room-utils';
 import type { FileInfo } from '@/types';
 
 const getFileIcon = (mimeType: string) => {
-  if (mimeType.startsWith('image/')) return <Image className="w-5 h-5 text-white" />;
+  if (mimeType.startsWith('image/')) return <ImageIcon className="w-5 h-5 text-white" />;
   if (mimeType.startsWith('video/')) return <Video className="w-5 h-5 text-white" />;
   if (mimeType.startsWith('audio/')) return <Music className="w-5 h-5 text-white" />;
   if (mimeType.includes('zip') || mimeType.includes('rar')) return <Archive className="w-5 h-5 text-white" />;
@@ -36,27 +36,26 @@ const formatSpeed = (bytesPerSecond: number): string => {
 
 const formatETA = (seconds: number): string => {
   if (seconds <= 0 || !isFinite(seconds)) return '--';
-  if (seconds < 60) return `${Math.ceil(seconds)}秒`;
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60);
-    const s = Math.ceil(seconds % 60);
-    return `${m}分${s > 0 ? s + '秒' : ''}`;
+  const total = Math.max(0, Math.ceil(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
-  const h = Math.floor(seconds / 3600);
-  const m = Math.ceil((seconds % 3600) / 60);
-  return `${h}时${m > 0 ? m + '分' : ''}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 };
 
 interface WebRTCFileReceiveProps {
-  onJoinRoom: (code: string) => void;
+  onJoinRoom: (code: string) => Promise<void>;
   files: FileInfo[];
   onDownloadFile: (fileId: string) => void;
   isConnected: boolean;
   isConnecting: boolean;
-  isWebSocketConnected?: boolean;
   downloadedFiles?: Map<string, File>;
+  pendingById?: ReadonlyMap<string, { progress: number }>;
+  resumingFileId?: string;
   error?: string | null;
-  onReset?: () => void;
   pickupCode?: string;
 }
 
@@ -66,10 +65,10 @@ export function WebRTCFileReceive({
   onDownloadFile,
   isConnected,
   isConnecting,
-  isWebSocketConnected = false,
   downloadedFiles,
+  pendingById,
+  resumingFileId,
   error = null,
-  onReset,
   pickupCode: propPickupCode
 }: WebRTCFileReceiveProps) {
   const [pickupCode, setPickupCode] = useState('');
@@ -80,7 +79,7 @@ export function WebRTCFileReceive({
   const displayPickupCode = propPickupCode || pickupCode;
 
   // 验证取件码是否存在
-  const validatePickupCode = async (code: string): Promise<boolean> => {
+  const validatePickupCode = useCallback(async (code: string): Promise<boolean> => {
     try {
       setIsValidating(true);
       console.log('开始验证取件码:', code);
@@ -98,7 +97,7 @@ export function WebRTCFileReceive({
     } finally {
       setIsValidating(false);
     }
-  };
+  }, [showToast]);
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,10 +108,10 @@ export function WebRTCFileReceive({
       const isValid = await validatePickupCode(code);
       if (isValid) {
         // 验证成功后再进行WebRTC连接
-        onJoinRoom(code);
+        await onJoinRoom(code);
       }
     }
-  }, [pickupCode, onJoinRoom]);
+  }, [pickupCode, onJoinRoom, validatePickupCode]);
 
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value.replace(/[^123456789ABCDEFGHIJKLMNPQRSTUVWXYZabcdefghijklmnpqrstuvwxyz]/g, '').toUpperCase();
@@ -137,60 +136,12 @@ export function WebRTCFileReceive({
   // 如果已经连接但没有文件，显示等待界面
   if ((isConnected || isConnecting) && files.length === 0) {
     return (
-      <div>
-        {/* 功能标题和状态 */}
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 bg-gradient-to-br from-blue-500 to-cyan-500 rounded-xl flex items-center justify-center">
-                <Download className="w-5 h-5 text-white" />
-              </div>
-              <div>
-                <h3 className="text-lg font-semibold text-slate-800">文件接收中</h3>
-                <p className="text-sm text-slate-600">取件码: {displayPickupCode}</p>
-              </div>
-            </div>
-            
-            <div className="flex items-center space-x-4">
-              <ConnectionStatus 
-                currentRoom={displayPickupCode ? { code: displayPickupCode, role: 'receiver' } : null}
-              />
-              
-              <Button
-                onClick={onReset}
-                variant="outline"
-                className="text-slate-600 hover:text-slate-800 border-slate-200 hover:border-slate-300"
-              >
-                重新开始
-              </Button>
-            </div>
-          </div>        <div className="text-center">
-          {/* 连接状态指示器 */}
-          <div className="flex items-center justify-center space-x-4 mb-6">
-            <div className="flex items-center">
-              <div className={`w-3 h-3 rounded-full mr-2 ${isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-orange-500 animate-spin'}`}></div>
-              <span className={`text-sm font-medium ${isConnected ? 'text-emerald-600' : 'text-orange-600'}`}>
-                {isConnected ? '连接已建立' : '连接中...'}
-              </span>
-            </div>
-          </div>
-
-          {/* 等待动画 */}
-          <div className="flex justify-center space-x-1 mb-6">
-            {[...Array(3)].map((_, i) => (
-              <div
-                key={i}
-                className="w-2 h-2 bg-blue-500 rounded-full animate-bounce"
-                style={{ animationDelay: `${i * 0.1}s` }}
-              ></div>
-            ))}
-          </div>
-
-          <div className="p-4 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-xl border border-blue-200">
-            <p className="text-xs sm:text-sm text-slate-600 text-center">
-              💡 <span className="font-medium">提示：</span>房间已连接，发送方清空文件列表后您会看到此界面，等待对方重新选择文件
-            </p>
-          </div>
+      <div className="transfer-heading rounded-xl bg-slate-50 p-4">
+        <div className="min-w-0">
+          <h3 className="text-base font-semibold text-slate-800">等待文件列表</h3>
+          {displayPickupCode && <p className="text-sm text-slate-600">取件码 {displayPickupCode}</p>}
         </div>
+        <ConnectionStatus currentRoom={displayPickupCode ? { code: displayPickupCode, role: 'receiver' } : null} />
       </div>
     );
   }
@@ -200,7 +151,7 @@ export function WebRTCFileReceive({
     return (
       <div className="space-y-4 sm:space-y-6">
         {/* 功能标题和状态 */}
-        <div className="flex items-center justify-between mb-6">
+        <div className="transfer-heading mb-4 sm:mb-6">
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-gradient-to-br from-emerald-500 to-teal-500 rounded-xl flex items-center justify-center">
               <Download className="w-5 h-5 text-white" />
@@ -225,7 +176,11 @@ export function WebRTCFileReceive({
               const isDownloading = file.status === 'downloading';
               const isCompleted = file.status === 'completed';
               const hasDownloadedFile = downloadedFiles?.has(file.id);
-              const currentProgress = file.progress;
+              const canSaveLocally = !!hasDownloadedFile;
+              const isTransferDone = isCompleted || hasDownloadedFile;
+              const isResuming = resumingFileId === file.id;
+              const paused = !isTransferDone && !isDownloading && pendingById?.get(file.id);
+              const currentProgress = paused ? paused.progress : file.progress;
               const currentSpeed = file.speed;
               const currentEta = file.eta;
               
@@ -247,51 +202,61 @@ export function WebRTCFileReceive({
                       <div className="flex-1 min-w-0">
                         <p className="font-medium text-slate-800 truncate text-sm sm:text-base">{file.name}</p>
                         <p className="text-sm text-slate-500">{formatFileSize(file.size)}</p>
-                        {hasDownloadedFile && (
-                          <p className="text-xs text-emerald-600 font-medium">✅ 传输完成，点击保存</p>
+                        {isTransferDone && (
+                          <p className="text-xs text-emerald-600 font-medium">✅ {canSaveLocally ? '传输完成，点击保存' : '传输完成，已写入目标位置'}</p>
                         )}
                       </div>
                     </div>
                     <Button
                       onClick={() => onDownloadFile(file.id)}
-                      disabled={!isConnected || isDownloading}
+                      disabled={isResuming || isDownloading || (!canSaveLocally && (!isConnected || isCompleted))}
                       className={`px-6 py-2 rounded-lg font-medium shadow-lg transition-all duration-200 hover:shadow-xl ${
-                        hasDownloadedFile 
+                        canSaveLocally 
                           ? 'bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white'
+                          : isTransferDone
+                          ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
                           : isDownloading
                           ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
                           : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white'
                       }`}
                     >
                       <Download className="w-4 h-4 mr-2" />
-                      {isDownloading ? '传输中...' : hasDownloadedFile ? '保存文件' : '开始传输'}
+                      {isResuming ? '校验断点…' : isDownloading ? '传输中...' : canSaveLocally ? '保存文件' : isTransferDone ? '已完成' : paused ? '继续传输' : '开始传输'}
                     </Button>
                   </div>
                   
-                  {(isDownloading || isCompleted) && currentProgress > 0 && (
-                    <div className="mt-3 space-y-2">
-                      <div className="flex justify-between items-center text-sm text-slate-600">
-                        <span>{hasDownloadedFile ? '传输完成' : '正在传输...'}</span>
-                        <div className="flex items-center space-x-3">
-                          {isDownloading && currentSpeed != null && currentSpeed > 0 && (
-                            <span className="text-xs text-blue-600 font-medium">{formatSpeed(currentSpeed)}</span>
-                          )}
-                          {isDownloading && currentEta != null && currentEta > 0 && (
-                            <span className="text-xs text-slate-500">剩余 {formatETA(currentEta)}</span>
-                          )}
-                          <span className="font-medium">{currentProgress.toFixed(1)}%</span>
-                        </div>
+                  {(isDownloading || isCompleted || paused) && currentProgress > 0 && (
+                    <div className="mt-3 space-y-1.5">
+                      <div className="flex justify-between items-center text-[11px] sm:text-xs text-slate-600">
+                        <span>{isTransferDone ? '传输完成' : paused ? '已暂停，进度已保存' : '正在传输...'}</span>
+                        <span className="inline-flex items-center justify-center tabular-nums font-mono text-[11px] sm:text-xs font-semibold text-slate-700 bg-slate-100 rounded-md px-2 py-0.5 min-w-[56px]">
+                          {currentProgress.toFixed(1)}%
+                        </span>
                       </div>
                       <div className="w-full bg-slate-200 rounded-full h-2">
                         <div 
                           className={`h-2 rounded-full transition-all duration-300 ${
-                            hasDownloadedFile
+                            isTransferDone
                               ? 'bg-gradient-to-r from-emerald-500 to-emerald-600' 
                               : 'bg-gradient-to-r from-emerald-500 to-teal-500'
                           }`}
                           style={{ width: `${currentProgress}%` }}
                         ></div>
                       </div>
+                      {isDownloading && (
+                        <div className="flex items-center gap-2 tabular-nums font-mono text-[11px] sm:text-xs">
+                          {currentSpeed != null && currentSpeed > 0 && (
+                            <span className="inline-flex items-center bg-blue-50 text-blue-600 px-2 py-0.5 rounded-md min-w-[78px] justify-center">
+                              {formatSpeed(currentSpeed)}
+                            </span>
+                          )}
+                          {currentEta != null && currentEta > 0 && (
+                            <span className="inline-flex items-center bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md min-w-[70px] justify-center">
+                              {formatETA(currentEta)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -307,7 +272,7 @@ export function WebRTCFileReceive({
   return (
     <div>
       {/* 功能标题和状态 */}
-      <div className="flex items-center justify-between mb-6 sm:mb-8">
+      <div className="transfer-heading mb-4 sm:mb-6">
         <div className="flex items-center space-x-3">
           <div className="w-10 h-10 bg-gradient-to-br from-emerald-500 to-teal-500 rounded-xl flex items-center justify-center">
             <Download className="w-5 h-5 text-white" />
@@ -381,7 +346,7 @@ export function WebRTCFileReceive({
       {/* 使用提示 */}
       <div className="mt-6 p-4 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-xl border border-blue-200">
         <p className="text-sm text-slate-600 text-center">
-          💡 <span className="font-medium">提示：</span>取件码由发送方提供，有效期为24小时
+          💡 <span className="font-medium">提示：</span>只要发送方保持在线，断线后可随时用原取件码重新加入。
         </p>
       </div>
     </div>

@@ -52,9 +52,6 @@ vendor/
 coverage.out
 coverage.html
 
-# Air热重载工具配置
-.air.toml
-
 # 数据库文件
 *.db
 *.sqlite
@@ -103,10 +100,15 @@ backup/
 
 *.log
 /bin/*
-./chuan-next/node_modules/
+/chuan-next/node_modules/
 # Next.js相关
 .next/
-./chuan/.next
-./internal/web/frontend/*
-./file-transfer-server
+/chuan/.next
+/internal/web/frontend/*
+!/internal/web/frontend/.gitkeep
+/file-transfer-server
 file-transfer-server
+/data/
+
+# Local isolated implementation worktrees
+.worktrees/

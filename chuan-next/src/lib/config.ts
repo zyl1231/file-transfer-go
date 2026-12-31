@@ -2,10 +2,23 @@
  * 环境配置管理
  */
 
-// 安全的环境变量访问
+const publicEnv: Record<string, string | undefined> = {
+  NODE_ENV: process.env.NODE_ENV,
+  NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
+  NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
+  NEXT_PUBLIC_BACKEND_PORT: process.env.NEXT_PUBLIC_BACKEND_PORT,
+  NEXT_PUBLIC_WS_URL: process.env.NEXT_PUBLIC_WS_URL,
+};
+
+// 浏览器环境必须通过静态属性读取 NEXT_PUBLIC_*，这样 Next.js 才能正确内联变量。
 const getEnv = (key: string, defaultValue: string = '') => {
+  const publicValue = publicEnv[key];
+  if (publicValue) {
+    return publicValue;
+  }
+
   try {
-    if (typeof process !== 'undefined' && process.env) {
+    if (typeof window === 'undefined' && typeof process !== 'undefined' && process.env) {
       return process.env[key] || defaultValue;
     }
   } catch {
@@ -27,17 +40,34 @@ const getCurrentBaseUrl = () => {
 // 动态获取 WebSocket URL - 总是在客户端运行时计算
 const getCurrentWsUrl = () => {
   if (typeof window !== 'undefined') {
-    // 检查是否是 Next.js 开发服务器（端口 3000 或 3001）
-    const isNextDevServer = window.location.hostname === 'localhost' && 
-                           (window.location.port === '3000' || window.location.port === '3001');
-    
-    if (isNextDevServer) {
-      // 开发模式：通过 Next.js 开发服务器访问，连接到后端 WebSocket
-      return `ws://${window.location.hostname}:8080`;
-    }
-    
-    // 生产模式或通过 Go 服务器访问：使用当前域名和端口
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const { hostname, port } = window.location;
+
+    // 优先使用后端地址环境变量（可覆盖开发和生产）
+    const backendUrl = getEnv('NEXT_PUBLIC_BACKEND_URL');
+    if (backendUrl) {
+      try {
+        const backend = new URL(backendUrl);
+        const backendWsProtocol = backend.protocol === 'https:' ? 'wss:' : 'ws:';
+        return `${backendWsProtocol}//${backend.host}`;
+      } catch {
+        // ignore invalid backend url and continue with runtime inference
+      }
+    }
+
+    // 开发脚本显式注入后端端口，沿用当前 hostname 以支持局域网设备访问。
+    const configuredBackendPort = getEnv('NEXT_PUBLIC_BACKEND_PORT');
+    if (configuredBackendPort) {
+      return `${protocol}//${hostname}:${configuredBackendPort}`;
+    }
+
+    // 兼容未使用开发脚本、直接启动 Next.js 的常用端口。
+    const isNextDevServer = port === '3000' || port === '3001';
+    if (isNextDevServer) {
+      return `${protocol}//${hostname}:8080`;
+    }
+
+    // 生产模式或通过 Go 服务器访问：使用当前域名和端口同源
     return `${protocol}//${window.location.host}`;
   }
   // 服务器端返回空字符串，强制在客户端计算
@@ -120,7 +150,16 @@ export function getWsUrl(): string {
   // 优先使用环境变量
   const envWsUrl = getEnv('NEXT_PUBLIC_WS_URL');
   if (envWsUrl) {
-    return envWsUrl;
+    try {
+      const configured = new URL(envWsUrl);
+      const protocol = configured.protocol === 'https:' ? 'wss:' : configured.protocol === 'http:' ? 'ws:' : configured.protocol;
+      if (protocol !== 'ws:' && protocol !== 'wss:') {
+        return '';
+      }
+      return `${protocol}//${configured.host}`;
+    } catch {
+      return '';
+    }
   }
   
   // 如果是服务器端（SSG构建时），返回空字符串
